@@ -1,0 +1,527 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>课程时间戳收藏夹</title>
+<style>
+:root{--ink:#1f2a32;--muted:#687780;--line:#e3eaee;--bg:#f4f6f7;--card:#fff;--accent:#2f6b7f;--soft:#e8f2f4;--softline:#96c3cd;--amber:#9c6500;--amber-bg:#fef6e6;--amber-line:#edd094}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.55 "Microsoft YaHei","PingFang SC",system-ui,sans-serif}
+button,input,select{font:inherit}
+a{color:var(--accent);text-decoration:none}
+a:hover{text-decoration:underline}
+.wrap{max-width:980px;margin:20px auto;padding:0 16px 40px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:15px 18px}
+.head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}
+h1{font-size:18px;margin:0;display:flex;align-items:center;gap:8px}
+.sub{font-size:12px;color:var(--muted)}
+.nav{display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+.btn{border:1px solid var(--line);background:#fff;border-radius:7px;padding:6px 11px;font-size:12.5px;color:var(--ink);cursor:pointer;display:inline-flex;align-items:center;gap:5px;text-decoration:none}
+.btn:hover{background:#f1f6f8;text-decoration:none}
+.btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+.btn.primary:hover{background:#255869}
+.controls{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px}
+select,input[type="search"],.note-inp{border:1px solid var(--line);border-radius:7px;padding:6px 10px;background:#fff;color:var(--ink);font-size:13px}
+#courseSel{min-width:220px;max-width:100%}
+#searchBox{flex:1;min-width:180px}
+.chk{display:inline-flex;align-items:center;gap:5px;font-size:12.5px;color:#4d5f69;cursor:pointer;user-select:none}
+.summary{display:flex;gap:16px;align-items:center;flex-wrap:wrap;margin-top:10px;padding-top:10px;border-top:1px solid var(--line);font-size:12.5px;color:var(--muted)}
+.summary b{color:var(--ink)}
+.groups{display:grid;gap:12px}
+.sess-card{background:var(--card);border:1px solid var(--line);border-radius:11px;overflow:hidden}
+.sess-head{display:flex;justify-content:space-between;align-items:center;gap:10px;flex-wrap:wrap;padding:10px 16px;background:#f8fafb;border-bottom:1px solid var(--line)}
+.sess-title{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-weight:600;font-size:13.5px}
+.badge{display:inline-flex;align-items:center;padding:1px 7px;border-radius:999px;font-size:11px;font-weight:600;background:var(--soft);color:var(--accent)}
+.badge.amber{background:var(--amber-bg);color:var(--amber);border:1px solid var(--amber-line)}
+.bm-list{display:grid}
+.bm-item{display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;align-items:start;padding:11px 16px;border-bottom:1px solid #eef3f5}
+.bm-item:last-child{border-bottom:0}
+.bm-item:hover{background:#fbfdfd}
+.ts-link{display:inline-flex;align-items:center;justify-content:center;min-width:62px;padding:4px 9px;border-radius:7px;background:var(--amber-bg);border:1px solid var(--amber-line);color:var(--amber);font-weight:700;font-size:13px;font-variant-numeric:tabular-nums;text-decoration:none}
+.ts-link:hover{background:#fdebc2;text-decoration:none}
+.bm-main{min-width:0;display:grid;gap:4px}
+.bm-note-line{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.bm-note-txt{font-weight:600;color:var(--ink);font-size:13.5px;overflow-wrap:anywhere}
+.bm-note-empty{color:#98a5ac;font-size:12.5px;font-style:italic}
+.bm-meta{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px;color:#556670}
+.ppt-chip{background:#edf4f6;color:#2b6273;border-radius:5px;padding:1px 6px;font-size:11.5px;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sub-quote{color:#495a63;font-size:12.5px;overflow-wrap:anywhere}
+.bm-time{font-size:11px;color:#91a0a8;font-variant-numeric:tabular-nums}
+.bm-actions{display:flex;gap:6px;align-items:center}
+.op{border:1px solid var(--line);background:#fff;color:#5b6c75;border-radius:6px;padding:3px 8px;font-size:11.5px;cursor:pointer}
+.op:hover{background:#f1f6f8;color:var(--ink)}
+.op.del:hover{background:#fdf0f0;border-color:#eab5b5;color:#a82424}
+.note-edit-row{display:flex;gap:6px;align-items:center;flex-wrap:wrap;margin-top:2px}
+.note-inp{flex:1;min-width:180px;padding:4px 8px;font-size:12.5px}
+.empty-box{background:var(--card);border:1px solid var(--line);border-radius:11px;padding:32px 18px;text-align:center;color:var(--muted)}
+.toast{position:fixed;right:18px;bottom:18px;background:#1f2a32;color:#fff;padding:8px 14px;border-radius:8px;font-size:12.5px;box-shadow:0 6px 20px rgba(0,0,0,.22);opacity:0;pointer-events:none;transition:opacity .18s}
+.toast.show{opacity:1}
+@media (max-width:640px){
+  .bm-item{grid-template-columns:1fr;gap:8px}
+  .bm-actions{justify-content:flex-start}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="head">
+      <div>
+        <h1>★ 课程时间戳收藏夹</h1>
+        <div class="sub">集中查看一门课所有视频里收藏的时间戳、PPT 节点、字幕原文与笔记，点击时间直接跳转播放</div>
+      </div>
+      <div class="nav">
+        <a id="backPlayer" class="btn primary" href="/">← 返回播放器</a>
+        <a class="btn" href="/speedtest">隧道测速</a>
+      </div>
+    </div>
+
+    <div class="controls">
+      <select id="courseSel" aria-label="选择课程"></select>
+      <input id="searchBox" type="search" placeholder="搜索备注、字幕原文、PPT 关键词或节次日期…">
+      <select id="sortSel" aria-label="排序方式">
+        <option value="lecture" selected>按课程节次顺序</option>
+        <option value="recent">按收藏时间倒序</option>
+      </select>
+      <label class="chk"><input id="onlyNote" type="checkbox"> 只看有备注</label>
+      <button id="refreshBtn" class="btn" type="button">↻ 刷新</button>
+      <button id="exportBtn" class="btn" type="button">导出 Markdown</button>
+    </div>
+
+    <div class="summary" id="summaryBar">正在加载课程与收藏…</div>
+  </div>
+
+  <div class="groups" id="groups"></div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+'use strict';
+const API = (location.protocol === 'http:' || location.protocol === 'https:') && location.port !== '18765'
+  ? location.origin : 'http://127.0.0.1:18080';
+const $ = id => document.getElementById(id);
+
+let courses = [];
+let manifests = new Map();
+let bookmarks = [];
+let editingId = null;
+let toastTimer = null;
+
+function clock(t) {
+  t = Math.max(0, Math.floor(Number(t) || 0));
+  const h = Math.floor(t / 3600), m = Math.floor(t / 60) % 60, s = t % 60;
+  return (h ? h + ':' : '') + String(m).padStart(2, '0') + ':' + String(s).padStart(2, '0');
+}
+function fmtTs(ms) {
+  if (!ms) return '';
+  return new Date(Number(ms)).toLocaleString('zh-CN', { month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', hour12: false });
+}
+function toast(msg) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+function playerUrl(teclId, sid, t) {
+  const p = new URLSearchParams();
+  if (teclId != null) p.set('teclId', String(teclId));
+  if (sid != null) p.set('sid', String(sid));
+  if (t != null) p.set('t', String(Math.max(0, Math.floor(Number(t) || 0))));
+  const q = p.toString();
+  return '/' + (q ? '?' + q : '');
+}
+
+async function getManifest(teclId) {
+  const key = String(teclId);
+  if (!manifests.has(key)) {
+    const req = fetch(API + '/api/course/' + encodeURIComponent(key), { cache: 'no-store' })
+      .then(r => r.ok ? r.json() : null)
+      .catch(() => null);
+    manifests.set(key, req);
+  }
+  return manifests.get(key);
+}
+
+function populateCourses(selectedId) {
+  const sel = $('courseSel');
+  const counts = new Map();
+  for (const b of bookmarks) {
+    const k = String(b.teclId);
+    counts.set(k, (counts.get(k) || 0) + 1);
+  }
+  sel.replaceChildren();
+  const allOpt = document.createElement('option');
+  allOpt.value = 'all';
+  allOpt.textContent = '全部课程（共 ' + bookmarks.length + ' 处收藏）';
+  sel.append(allOpt);
+
+  for (const c of courses) {
+    const o = document.createElement('option');
+    const n = counts.get(String(c.teclId)) || 0;
+    o.value = String(c.teclId);
+    o.textContent = (c.name || ('课程 ' + c.teclId)) + (n ? '（' + n + ' 处收藏）' : '（0 处）');
+    sel.append(o);
+  }
+  if (selectedId && (selectedId === 'all' || courses.some(c => String(c.teclId) === String(selectedId)))) {
+    sel.value = String(selectedId);
+  } else if (courses.length) {
+    const withBm = courses.find(c => (counts.get(String(c.teclId)) || 0) > 0);
+    sel.value = String((withBm || courses[0]).teclId);
+  } else {
+    sel.value = 'all';
+  }
+}
+
+function filteredBookmarks() {
+  const cid = $('courseSel').value;
+  const kw = $('searchBox').value.trim().toLowerCase();
+  const onlyNote = $('onlyNote').checked;
+  return bookmarks.filter(b => {
+    if (cid !== 'all' && String(b.teclId) !== String(cid)) return false;
+    if (onlyNote && !(b.note || '').trim()) return false;
+    if (kw) {
+      const hay = [b.courseName, b.sessionTitle, b.sessionLabel, b.note, b.ppt, b.subtitle, clock(b.t)]
+        .join(' ').toLowerCase();
+      if (!hay.includes(kw)) return false;
+    }
+    return true;
+  });
+}
+
+async function render() {
+  const cid = $('courseSel').value;
+  $('backPlayer').href = cid !== 'all' ? playerUrl(cid) : '/';
+  if (cid !== 'all') {
+    const url = new URL(location.href);
+    url.searchParams.set('teclId', cid);
+    history.replaceState(null, '', url.toString());
+  }
+
+  let curManifest = null;
+  if (cid !== 'all') curManifest = await getManifest(cid);
+
+  const list = filteredBookmarks();
+  const sessionPosMap = new Map();
+  const sessionObjMap = new Map();
+  if (curManifest && Array.isArray(curManifest.sessions)) {
+    curManifest.sessions.forEach((s, idx) => {
+      sessionPosMap.set(String(s.id), idx + 1);
+      sessionObjMap.set(String(s.id), s);
+    });
+  }
+
+  const courseTotalSessions = curManifest?.sessions?.length
+    || (cid !== 'all' ? (courses.find(c => String(c.teclId) === String(cid))?.sessions || 0) : courses.reduce((a, c) => a + (c.sessions || 0), 0));
+  const coveredSessions = new Set(list.map(b => b.teclId + ':' + b.sid)).size;
+  $('summaryBar').innerHTML =
+    `<span>当前筛选：<b>${list.length}</b> 处收藏</span>` +
+    `<span>覆盖节次：<b>${coveredSessions}</b>${courseTotalSessions ? ' / ' + courseTotalSessions + ' 节' : ' 节'}</span>` +
+    `<span>全库总计：<b>${bookmarks.length}</b> 处收藏</span>`;
+
+  const box = $('groups');
+  box.replaceChildren();
+  if (!list.length) {
+    const empty = document.createElement('div');
+    empty.className = 'empty-box';
+    empty.innerHTML = bookmarks.length === 0
+      ? '还没有收藏任何时间戳。<br>回到播放器播放视频时，点击控制栏的 <b>「☆ 收藏」</b> 或按快捷键 <b>B</b> 即可收藏当前时间点。'
+      : '当前课程或筛选条件下没有匹配的收藏。';
+    box.append(empty);
+    return;
+  }
+
+  const sortMode = $('sortSel').value;
+  if (sortMode === 'recent') {
+    const card = document.createElement('section');
+    card.className = 'sess-card';
+    const head = document.createElement('div');
+    head.className = 'sess-head';
+    head.innerHTML = `<div class="sess-title">按收藏时间倒序 <span class="badge amber">${list.length} 处</span></div>`;
+    const listEl = document.createElement('div');
+    listEl.className = 'bm-list';
+    const sorted = [...list].sort((a, b) => Number(b.createdAt || 0) - Number(a.createdAt || 0));
+    sorted.forEach(b => listEl.append(buildBookmarkRow(b, true, sessionPosMap)));
+    card.append(head, listEl);
+    box.append(card);
+    return;
+  }
+
+  // Group by (teclId, sid) in lecture order
+  const groups = new Map();
+  for (const b of list) {
+    const key = b.teclId + ':' + b.sid;
+    if (!groups.has(key)) {
+      const mIdx = String(b.teclId) === String(cid) ? (sessionPosMap.get(String(b.sid)) || Number(b.sessionIndex) || 0) : (Number(b.sessionIndex) || 0);
+      const sObj = String(b.teclId) === String(cid) ? sessionObjMap.get(String(b.sid)) : null;
+      const sTitle = sObj?.time ? sObj.time.slice(0, 16) : (b.sessionTitle || ('节次 ' + b.sid));
+      groups.set(key, {
+        teclId: b.teclId,
+        courseName: b.courseName || (courses.find(c => String(c.teclId) === String(b.teclId))?.name || ('课程 ' + b.teclId)),
+        sid: b.sid,
+        sessionIndex: mIdx,
+        sessionTitle: sTitle,
+        week: sObj?.week || null,
+        items: []
+      });
+    }
+    groups.get(key).items.push(b);
+  }
+
+  const orderedGroups = [...groups.values()].sort((a, b) => {
+    if (String(a.teclId) !== String(b.teclId)) return String(a.teclId).localeCompare(String(b.teclId));
+    if (a.sessionIndex !== b.sessionIndex) return a.sessionIndex - b.sessionIndex;
+    return String(a.sessionTitle).localeCompare(String(b.sessionTitle));
+  });
+
+  for (const g of orderedGroups) {
+    g.items.sort((a, b) => Number(a.t) - Number(b.t) || Number(a.createdAt || 0) - Number(b.createdAt || 0));
+    const card = document.createElement('section');
+    card.className = 'sess-card';
+    const head = document.createElement('div');
+    head.className = 'sess-head';
+    const titleWrap = document.createElement('div');
+    titleWrap.className = 'sess-title';
+    const prefix = cid === 'all' ? (g.courseName + ' · ') : '';
+    const idxTxt = g.sessionIndex ? ('第 ' + g.sessionIndex + ' 节 · ') : '';
+    const wkTxt = g.week ? ('（第 ' + g.week + ' 周）') : '';
+    titleWrap.textContent = prefix + idxTxt + g.sessionTitle + wkTxt;
+    const cntBadge = document.createElement('span');
+    cntBadge.className = 'badge amber';
+    cntBadge.textContent = g.items.length + ' 处收藏';
+    titleWrap.append(cntBadge);
+
+    const openLink = document.createElement('a');
+    openLink.className = 'btn';
+    openLink.href = playerUrl(g.teclId, g.sid, g.items[0].t);
+    openLink.textContent = '从首处收藏播放 ↗';
+    head.append(titleWrap, openLink);
+
+    const listEl = document.createElement('div');
+    listEl.className = 'bm-list';
+    g.items.forEach(b => listEl.append(buildBookmarkRow(b, false, sessionPosMap)));
+    card.append(head, listEl);
+    box.append(card);
+  }
+}
+
+function buildBookmarkRow(b, showSessionPrefix, sessionPosMap) {
+  const row = document.createElement('div');
+  row.className = 'bm-item';
+
+  const tsLink = document.createElement('a');
+  tsLink.className = 'ts-link';
+  tsLink.href = playerUrl(b.teclId, b.sid, b.t);
+  tsLink.textContent = clock(b.t);
+  tsLink.title = '跳转到 ' + clock(b.t) + ' 播放';
+
+  const main = document.createElement('div');
+  main.className = 'bm-main';
+
+  if (showSessionPrefix) {
+    const loc = document.createElement('div');
+    loc.className = 'bm-meta';
+    const idx = sessionPosMap.get(String(b.sid)) || Number(b.sessionIndex) || 0;
+    loc.textContent = (b.courseName || '课程 ' + b.teclId) + ' · ' + (idx ? '第 ' + idx + ' 节 · ' : '') + (b.sessionTitle || '节次 ' + b.sid);
+    main.append(loc);
+  }
+
+  if (editingId === b.id) {
+    const editRow = document.createElement('div');
+    editRow.className = 'note-edit-row';
+    const inp = document.createElement('input');
+    inp.type = 'text';
+    inp.className = 'note-inp';
+    inp.value = b.note || '';
+    inp.placeholder = '输入备注（例如：重点例题 / 考前必看）…';
+    const saveBtn = document.createElement('button');
+    saveBtn.type = 'button';
+    saveBtn.className = 'op';
+    saveBtn.textContent = '保存';
+    const cancelBtn = document.createElement('button');
+    cancelBtn.type = 'button';
+    cancelBtn.className = 'op';
+    cancelBtn.textContent = '取消';
+    const doSave = () => updateNote(b, inp.value.trim());
+    saveBtn.onclick = doSave;
+    cancelBtn.onclick = () => { editingId = null; render(); };
+    inp.addEventListener('keydown', e => {
+      if (e.key === 'Enter') { e.preventDefault(); doSave(); }
+      else if (e.key === 'Escape') { e.preventDefault(); editingId = null; render(); }
+    });
+    editRow.append(inp, saveBtn, cancelBtn);
+    main.append(editRow);
+    setTimeout(() => inp.focus(), 10);
+  } else {
+    const noteLine = document.createElement('div');
+    noteLine.className = 'bm-note-line';
+    const noteSpan = document.createElement('span');
+    if ((b.note || '').trim()) {
+      noteSpan.className = 'bm-note-txt';
+      noteSpan.textContent = b.note;
+    } else {
+      noteSpan.className = 'bm-note-empty';
+      noteSpan.textContent = '（无备注，点右侧「备注」补充）';
+    }
+    noteLine.append(noteSpan);
+    main.append(noteLine);
+  }
+
+  if (b.ppt || b.subtitle) {
+    const meta = document.createElement('div');
+    meta.className = 'bm-meta';
+    if (b.ppt) {
+      const chip = document.createElement('span');
+      chip.className = 'ppt-chip';
+      chip.textContent = 'PPT: ' + b.ppt;
+      meta.append(chip);
+    }
+    if (b.subtitle) {
+      const sq = document.createElement('span');
+      sq.className = 'sub-quote';
+      sq.textContent = '“' + b.subtitle + '”';
+      meta.append(sq);
+    }
+    main.append(meta);
+  }
+
+  const timeEl = document.createElement('div');
+  timeEl.className = 'bm-time';
+  timeEl.textContent = '收藏于 ' + fmtTs(b.createdAt || b.updatedAt);
+  main.append(timeEl);
+
+  const ops = document.createElement('div');
+  ops.className = 'bm-actions';
+  const editBtn = document.createElement('button');
+  editBtn.type = 'button';
+  editBtn.className = 'op';
+  editBtn.textContent = '备注';
+  editBtn.onclick = () => { editingId = b.id; render(); };
+  const delBtn = document.createElement('button');
+  delBtn.type = 'button';
+  delBtn.className = 'op del';
+  delBtn.textContent = '删除';
+  delBtn.onclick = () => deleteBookmark(b);
+  ops.append(editBtn, delBtn);
+
+  row.append(tsLink, main, ops);
+  return row;
+}
+
+async function updateNote(b, note) {
+  try {
+    const r = await fetch(API + '/api/bookmarks', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: b.id, teclId: b.teclId, sid: b.sid, note })
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const d = await r.json();
+    if (d.item) {
+      const idx = bookmarks.findIndex(x => x.id === d.item.id);
+      if (idx >= 0) bookmarks[idx] = d.item;
+    }
+    editingId = null;
+    toast('备注已保存');
+    render();
+  } catch (e) {
+    toast('保存失败：' + e.message);
+  }
+}
+
+async function deleteBookmark(b) {
+  try {
+    const r = await fetch(API + '/api/bookmarks/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ id: b.id })
+    });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    bookmarks = bookmarks.filter(x => x.id !== b.id);
+    populateCourses($('courseSel').value);
+    toast('已删除 ' + clock(b.t) + ' 的收藏');
+    render();
+  } catch (e) {
+    toast('删除失败：' + e.message);
+  }
+}
+
+function exportMarkdown() {
+  const list = filteredBookmarks();
+  if (!list.length) { toast('没有可导出的收藏'); return; }
+  const cid = $('courseSel').value;
+  const cname = cid === 'all' ? '全部课程' : (courses.find(c => String(c.teclId) === String(cid))?.name || ('课程 ' + cid));
+  const lines = ['# ' + cname + ' · 视频时间戳收藏', ''];
+  const groups = new Map();
+  for (const b of list) {
+    const key = b.teclId + ':' + b.sid;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(b);
+  }
+  for (const items of groups.values()) {
+    items.sort((a, b) => Number(a.t) - Number(b.t));
+    const f = items[0];
+    const headPrefix = cid === 'all' ? ((f.courseName || f.teclId) + ' · ') : '';
+    const idx = f.sessionIndex ? ('第 ' + f.sessionIndex + ' 节 · ') : '';
+    lines.push('## ' + headPrefix + idx + (f.sessionTitle || ('节次 ' + f.sid)));
+    for (const b of items) {
+      const parts = ['**[' + clock(b.t) + '](' + location.origin + playerUrl(b.teclId, b.sid, b.t) + ')**'];
+      if (b.note) parts.push(b.note);
+      if (b.ppt) parts.push('`PPT: ' + b.ppt + '`');
+      if (b.subtitle) parts.push('> ' + b.subtitle);
+      lines.push('- ' + parts.join(' — '));
+    }
+    lines.push('');
+  }
+  const md = lines.join('\n');
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    navigator.clipboard.writeText(md).then(() => toast('已复制 Markdown 到剪贴板')).catch(() => downloadMd(cname, md));
+  } else {
+    downloadMd(cname, md);
+  }
+}
+function downloadMd(name, text) {
+  const blob = new Blob([text], { type: 'text/markdown;charset=utf-8' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = name + '-bookmarks.md';
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  toast('已下载 Markdown 文件');
+}
+
+async function loadAll(keepSelection = false) {
+  const prevSel = keepSelection ? $('courseSel').value : new URLSearchParams(location.search).get('teclId');
+  try {
+    const [cr, br, pr] = await Promise.all([
+      fetch(API + '/api/courses', { cache: 'no-store' }),
+      fetch(API + '/api/bookmarks?_=' + Date.now(), { cache: 'no-store' }),
+      fetch(API + '/api/progress', { cache: 'no-store' }).catch(() => null)
+    ]);
+    const cd = await cr.json();
+    courses = (cd.courses || []).filter(c => c.status === 'ready');
+    const bd = await br.json();
+    bookmarks = Array.isArray(bd.items) ? bd.items : [];
+    let fallbackTecl = prevSel;
+    if (!fallbackTecl && pr && pr.ok) {
+      const pd = await pr.json();
+      if (pd?.last?.teclId != null) fallbackTecl = String(pd.last.teclId);
+    }
+    populateCourses(fallbackTecl);
+    await render();
+  } catch (e) {
+    $('summaryBar').innerHTML = `<span style="color:#b83232">加载失败：${e.message}（请检查 SSH 隧道与后端服务）</span>`;
+  }
+}
+
+$('courseSel').onchange = () => render();
+$('sortSel').onchange = () => render();
+$('onlyNote').onchange = () => render();
+$('searchBox').oninput = () => render();
+$('refreshBtn').onclick = () => { loadAll(true); toast('已刷新'); };
+$('exportBtn').onclick = exportMarkdown;
+
+loadAll(false);
+</script>
+</body>
+</html>

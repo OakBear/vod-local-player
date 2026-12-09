@@ -18,9 +18,12 @@ normandy.txt
 # 运行时状态与日志
 backend/progress.json
 backend/progress.json.bak-*
+backend/bookmarks.json
+backend/prefs.json
 backend/playback.jsonl*
 backend/run/
 *.log
+*.tmp
 __pycache__/
 *.pyc
 

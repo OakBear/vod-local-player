@@ -1,13 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """huanYuan (source-replacement) backend for <user> @ <node>."""
-"""v1.8: fast-seek (WILLNEED read-ahead + 60s write timeout), multi-speed friendly
-     (TCP flow control + aggressive page-cache warming), stutter awareness
-     (client telemetry A + server rebuffer-inference B), persistent progress,
-     Keda SPA adapter, playback.jsonl diagnostics.
-     v1.8 fixes: progress ts clamp (future client clocks), manifest cache keyed by
-     mtime, /api/history marked deprecated, /api/version endpoint."""
-import json, os, re, time, socket, socketserver, threading, datetime, mimetypes, logging
+"""v1.9: Windows speedtest (/api/ping, /api/speedtest, /speedtest), live stall
+     self-check (/api/health + active stream tracking + MP4 moov layout check),
+     anti-HOL-blocking streaming (bounded open-ended 206 ranges, 128KB chunks,
+     TCP_NODELAY + 256KB loopback SNDBUF, targeted moov/seek fadvise instead of
+     unconditional whole-file disk storm), cached manifests, HEAD support."""
+import json, os, re, time, uuid, struct, socket, socketserver, threading, datetime, mimetypes, logging
 from logging.handlers import RotatingFileHandler
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -17,7 +16,7 @@ ROOT    = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 CATALOG = os.path.join(ROOT, 'backend', 'catalog.json')
 PORT    = int(os.environ.get('VOD_PORT', '18080'))
 HOST    = '127.0.0.1'
-VERSION = '1.8'
+VERSION = '1.9'
 STARTED_AT = int(time.time())
 
 COURSE_RE = re.compile(r'^/api/course/(\d+)$')
@@ -36,8 +35,16 @@ EXT_CT = {'.html':'text/html; charset=utf-8', '.htm':'text/html; charset=utf-8',
           '.mp4':'video/mp4', '.m4a':'audio/mp4', '.txt':'text/plain; charset=utf-8', '.map':'application/json'}
 FADV_SEQ = 2          # POSIX_FADV_SEQUENTIAL
 FADV_WILLNEED = 3     # POSIX_FADV_WILLNEED (eager prefetch into page cache)
-LOOKAHEAD = 64 * 1024 * 1024   # warm 64MB around a seek point
+LOOKAHEAD = 16 * 1024 * 1024   # warm 16MB around a seek point (gentle on BeeGFS)
 WRITE_TIMEOUT = 60.0   # a full browser buffer can legitimately stop reading for a while
+STREAM_CHUNK = 128 * 1024       # 128KB write chunks: fast abort + smooth SSH multiplexing
+OPEN_RANGE_HEAD = 3 * 1024 * 1024  # cap open-ended bytes=0- for moov_first (covers moov + 1st GOP)
+OPEN_RANGE_BACK_HEAD = 512 * 1024  # cap open-ended bytes=0- for moov_last (prevents 11MB SSH waste!)
+OPEN_RANGE_CAP  = 2 * 1024 * 1024  # cap open-ended bytes=X- to 2MB (faster abort on rapid jumps)
+VIDEO_SNDBUF    = 256 * 1024    # limit loopback send buffer to reduce SSH HOL blocking
+_SPEEDTEST_BUF  = os.urandom(1024 * 1024)  # 1MiB incompressible payload (defeats ssh -C)
+SPEEDTEST_DEFAULT_MB = 8.0
+SPEEDTEST_MAX_MB     = 64.0
 
 _diag = logging.getLogger('vod.playback')
 _diag.setLevel(logging.INFO)
@@ -60,6 +67,9 @@ _seek_count  = 0      # partial-range (seek) requests served
 _aborted     = 0      # requests cut off mid-stream (rapid drag)
 _samples     = deque()
 _WINDOW      = 5.0
+_active_streams = {}  # stream_id -> live transfer metadata for /api/health
+_stream_seq     = 0
+_mp4_cache      = {}  # path -> ((mtime_ns, size), layout_dict)
 
 # ---------------- watch history ----------------
 _watch  = {}
@@ -147,6 +157,295 @@ def _prog_view():
         return {'version': 1, 'last': _prog['last'],
                 'sessions': dict(_prog['sessions']), 'updated': _prog['updated']}
 
+# ---------------- timestamp bookmarks (persistent, survives restart) ----------------
+BOOKMARKS_FILE = os.path.join(ROOT, 'backend', 'bookmarks.json')
+_bookmarks = {'version': 1, 'items': [], 'updated': 0}
+_bookmarks_loaded = False
+
+def _load_bookmarks():
+    global _bookmarks, _bookmarks_loaded
+    if _bookmarks_loaded:
+        return _bookmarks
+    _bookmarks_loaded = True
+    try:
+        with open(BOOKMARKS_FILE, encoding='utf-8') as f:
+            d = json.load(f)
+        if isinstance(d, dict) and isinstance(d.get('items'), list):
+            _bookmarks['items'] = [x for x in d['items'] if isinstance(x, dict) and x.get('id')]
+            _bookmarks['updated'] = d.get('updated') or 0
+    except Exception:
+        pass
+    return _bookmarks
+
+def _save_bookmarks():
+    tmp = BOOKMARKS_FILE + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(_bookmarks, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, BOOKMARKS_FILE)
+        return True
+    except Exception:
+        return False
+
+def _course_name_for(tecl_id):
+    for c in load_catalog():
+        if str(c.get('teclId')) == str(tecl_id):
+            return c.get('name') or ('课程 %s' % tecl_id)
+    return '课程 %s' % tecl_id
+
+def _session_meta_for(tecl_id, sid):
+    m = _get_manifest(str(tecl_id))
+    if not m:
+        return None, None, None
+    sessions = m.get('sessions') or []
+    for idx, s in enumerate(sessions, 1):
+        if str(s.get('id')) == str(sid):
+            t_str = (s.get('time') or '')[:16] or s.get('label') or ('节次 %s' % sid)
+            return s.get('label') or '', t_str, idx
+    return None, None, None
+
+def _clean_text(val, limit=300):
+    if val is None:
+        return ''
+    return re.sub(r'\s+', ' ', str(val)).strip()[:limit]
+
+def _bookmarks_view(q=None):
+    _load_bookmarks()
+    tecl_filter = q.get('teclId', [''])[0] if q else ''
+    sid_filter = q.get('sid', [''])[0] if q else ''
+    with _lock:
+        items = [dict(x) for x in _bookmarks['items']]
+        updated = _bookmarks['updated']
+    if tecl_filter:
+        items = [x for x in items if str(x.get('teclId')) == str(tecl_filter)]
+    if sid_filter:
+        items = [x for x in items if str(x.get('sid')) == str(sid_filter)]
+    items.sort(key=lambda x: (str(x.get('teclId', '')), int(x.get('sessionIndex') or 0), int(x.get('t') or 0), int(x.get('createdAt') or 0)))
+    return {'version': 1, 'updated': updated, 'total': len(items), 'items': items}
+
+def _upsert_bookmark(payload):
+    _load_bookmarks()
+    if not isinstance(payload, dict):
+        return None, 'invalid json'
+    tecl = payload.get('teclId')
+    sid = payload.get('sid')
+    if tecl is None or sid is None:
+        return None, 'missing teclId or sid'
+    try:
+        tecl_i = int(tecl)
+        sid_i = int(sid) if str(sid).isdigit() else str(sid)
+        t_val = max(0, int(round(float(payload.get('t') or 0))))
+    except (TypeError, ValueError):
+        return None, 'invalid numeric field'
+
+    now_ms = int(time.time() * 1000)
+    bid = str(payload.get('id') or '').strip()
+    note = _clean_text(payload.get('note'), 500)
+    subtitle = _clean_text(payload.get('subtitle'), 400)
+    ppt = _clean_text(payload.get('ppt'), 300)
+    course_name = _clean_text(payload.get('courseName'), 120) or _course_name_for(tecl_i)
+    s_label, s_title, s_idx = _session_meta_for(tecl_i, sid_i)
+    session_label = _clean_text(payload.get('sessionLabel'), 120) or (s_label or '')
+    session_title = _clean_text(payload.get('sessionTitle'), 120) or (s_title or ('节次 %s' % sid_i))
+    try:
+        session_idx = int(payload.get('sessionIndex')) if payload.get('sessionIndex') is not None else (s_idx or 0)
+    except (TypeError, ValueError):
+        session_idx = s_idx or 0
+
+    with _lock:
+        target = None
+        if bid:
+            for item in _bookmarks['items']:
+                if item.get('id') == bid:
+                    target = item
+                    break
+        elif not payload.get('allowDuplicate'):
+            # Avoid accidental double-click duplicates within +-2s in the same session
+            for item in _bookmarks['items']:
+                if str(item.get('teclId')) == str(tecl_i) and str(item.get('sid')) == str(sid_i) and abs(int(item.get('t') or 0) - t_val) <= 2:
+                    target = item
+                    break
+
+        if target is not None:
+            if 't' in payload and payload.get('t') is not None:
+                target['t'] = t_val
+            if 'note' in payload:
+                target['note'] = note
+            if subtitle:
+                target['subtitle'] = subtitle
+            if ppt:
+                target['ppt'] = ppt
+            if course_name:
+                target['courseName'] = course_name
+            if session_label:
+                target['sessionLabel'] = session_label
+            if session_title:
+                target['sessionTitle'] = session_title
+            if session_idx:
+                target['sessionIndex'] = session_idx
+            target['updatedAt'] = now_ms
+            res = dict(target)
+            created = False
+        else:
+            new_item = {
+                'id': 'bm_%d_%s' % (now_ms, uuid.uuid4().hex[:6]),
+                'teclId': tecl_i,
+                'courseName': course_name,
+                'sid': sid_i,
+                'sessionLabel': session_label,
+                'sessionTitle': session_title,
+                'sessionIndex': session_idx,
+                't': t_val,
+                'note': note,
+                'subtitle': subtitle,
+                'ppt': ppt,
+                'createdAt': now_ms,
+                'updatedAt': now_ms,
+            }
+            _bookmarks['items'].append(new_item)
+            res = dict(new_item)
+            created = True
+        _bookmarks['updated'] = now_ms
+        _save_bookmarks()
+    return {'ok': True, 'created': created, 'item': res, 'updated': now_ms}, None
+
+def _delete_bookmark(bid):
+    _load_bookmarks()
+    if not bid:
+        return False
+    with _lock:
+        before = len(_bookmarks['items'])
+        _bookmarks['items'] = [x for x in _bookmarks['items'] if x.get('id') != bid]
+        if len(_bookmarks['items']) == before:
+            return False
+        _bookmarks['updated'] = int(time.time() * 1000)
+        _save_bookmarks()
+        return True
+
+# ---------------- per-course crop & dual-window layout prefs (persistent) ----------------
+PREFS_FILE = os.path.join(ROOT, 'backend', 'prefs.json')
+_prefs = {'version': 1, 'crops': {}, 'layouts': {}, 'updated': 0}
+_prefs_loaded = False
+
+def _load_prefs():
+    global _prefs, _prefs_loaded
+    if _prefs_loaded:
+        return _prefs
+    _prefs_loaded = True
+    try:
+        with open(PREFS_FILE, encoding='utf-8') as f:
+            d = json.load(f)
+        if isinstance(d, dict):
+            _prefs['crops'] = d.get('crops') if isinstance(d.get('crops'), dict) else {}
+            _prefs['layouts'] = d.get('layouts') if isinstance(d.get('layouts'), dict) else {}
+            _prefs['updated'] = d.get('updated') or 0
+    except Exception:
+        pass
+    return _prefs
+
+def _save_prefs():
+    tmp = PREFS_FILE + '.tmp'
+    try:
+        with open(tmp, 'w', encoding='utf-8') as f:
+            json.dump(_prefs, f, ensure_ascii=False, indent=1)
+        os.replace(tmp, PREFS_FILE)
+        return True
+    except Exception:
+        return False
+
+def _norm_rect(r, min_span=0.05):
+    if not isinstance(r, dict):
+        return None
+    try:
+        x = float(r.get('x', 0.0))
+        y = float(r.get('y', 0.0))
+        w = float(r.get('w', 1.0))
+        h = float(r.get('h', 1.0))
+    except (TypeError, ValueError):
+        return None
+    x = max(0.0, min(1.0 - min_span, x))
+    y = max(0.0, min(1.0 - min_span, y))
+    w = max(min_span, min(1.0 - x, w))
+    h = max(min_span, min(1.0 - y, h))
+    return {'x': round(x, 5), 'y': round(y, 5), 'w': round(w, 5), 'h': round(h, 5)}
+
+def _prefs_view():
+    _load_prefs()
+    with _lock:
+        return {'version': 1, 'crops': dict(_prefs['crops']),
+                'layouts': dict(_prefs['layouts']), 'updated': _prefs['updated']}
+
+def _merge_prefs(payload):
+    _load_prefs()
+    if not isinstance(payload, dict):
+        return False
+    now_ms = int(time.time() * 1000)
+    changed = False
+    with _lock:
+        crops = payload.get('crops')
+        if isinstance(crops, dict):
+            for k, v in crops.items():
+                ks = str(k)[:80]
+                if not ks:
+                    continue
+                cur = _prefs['crops'].get(ks)
+                cur_ts = int(cur.get('ts', 0)) if isinstance(cur, dict) else 0
+                if v is None or (isinstance(v, dict) and v.get('reset')):
+                    ts = _sanitize_ts((v or {}).get('ts') if isinstance(v, dict) else now_ms, now_ms) or now_ms
+                    if ts >= cur_ts and ks in _prefs['crops']:
+                        _prefs['crops'].pop(ks, None)
+                        changed = True
+                    continue
+                rect = _norm_rect(v, 0.06)
+                if not rect:
+                    continue
+                ts = _sanitize_ts(v.get('ts') or now_ms, now_ms) or now_ms
+                if ts < cur_ts:
+                    continue
+                rect['ts'] = ts
+                _prefs['crops'][ks] = rect
+                changed = True
+
+        layouts = payload.get('layouts')
+        if isinstance(layouts, dict):
+            for k, v in layouts.items():
+                ks = str(k)[:40]
+                if not ks:
+                    continue
+                cur = _prefs['layouts'].get(ks)
+                cur_ts = int(cur.get('ts', 0)) if isinstance(cur, dict) else 0
+                if v is None or (isinstance(v, dict) and v.get('reset')):
+                    ts = _sanitize_ts((v or {}).get('ts') if isinstance(v, dict) else now_ms, now_ms) or now_ms
+                    if ts >= cur_ts and ks in _prefs['layouts']:
+                        _prefs['layouts'].pop(ks, None)
+                        changed = True
+                    continue
+                if not isinstance(v, dict):
+                    continue
+                ts = _sanitize_ts(v.get('ts') or now_ms, now_ms) or now_ms
+                if ts < cur_ts:
+                    continue
+                m_rect = _norm_rect(v.get('main'), 0.12)
+                p_rect = _norm_rect(v.get('pip'), 0.12)
+                if not m_rect and not p_rect:
+                    continue
+                entry = {'ts': ts}
+                if m_rect:
+                    entry['main'] = m_rect
+                if p_rect:
+                    entry['pip'] = p_rect
+                if isinstance(v.get('z'), list) and len(v['z']) == 2:
+                    entry['z'] = [int(v['z'][0]), int(v['z'][1])]
+                if 'custom' in v:
+                    entry['custom'] = bool(v['custom'])
+                _prefs['layouts'][ks] = entry
+                changed = True
+
+        if changed:
+            _prefs['updated'] = now_ms
+            _save_prefs()
+    return True
+
 # ---------------- stutter awareness ----------------
 _stutter = {}
 REBUF_GAP = 5 * 1024 * 1024
@@ -213,9 +512,10 @@ def _stats():
             'total_requests': tr, 'seek_requests': sk, 'aborted_requests': ab, 'warmed_files': wf,
             'speed_bps': int(sp), 'speed_human': _human(sp) + '/s', 'window_s': _WINDOW}
 
-def _duration_for(tecl_id, fname):
+def _get_manifest(tecl_id):
     """manifest 缓存按 (mtime, size) 失效：增量下载改写 manifest 后不必重启进程。"""
-    d = course_dir(tecl_id)
+    key = str(tecl_id)
+    d = course_dir(key)
     mfp = os.path.join(d, 'manifest.json') if d else None
     stamp = None
     if mfp and os.path.isfile(mfp):
@@ -223,7 +523,7 @@ def _duration_for(tecl_id, fname):
             s = os.stat(mfp); stamp = (s.st_mtime_ns, s.st_size)
         except OSError:
             stamp = None
-    cached = _manifest_cache.get(tecl_id)
+    cached = _manifest_cache.get(key)
     if not cached or cached[0] != stamp:
         m = None
         if stamp:
@@ -232,13 +532,147 @@ def _duration_for(tecl_id, fname):
             except Exception:
                 m = None
         cached = (stamp, m)
-        _manifest_cache[tecl_id] = cached
-    m = cached[1]
+        _manifest_cache[key] = cached
+    return cached[1]
+
+def _duration_for(tecl_id, fname):
+    m = _get_manifest(tecl_id)
     if not m: return None
     for s in m.get('sessions', []):
         for c in s.get('channels', []):
             if os.path.basename(c.get('file', '')) == fname: return c.get('duration_s')
     return None
+
+def _mp4_layout(path):
+    """Inspect top-level MP4 boxes to see if moov is at front or back (cached by mtime/size)."""
+    if not path or not os.path.isfile(path):
+        return None
+    try:
+        st = os.stat(path)
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    cached = _mp4_cache.get(path)
+    if cached and cached[0] == stamp:
+        return cached[1]
+    sz = stamp[1]
+    pos = 0
+    atoms = []
+    moov_off = moov_sz = None
+    try:
+        with open(path, 'rb') as fp:
+            while pos < sz and len(atoms) < 16:
+                fp.seek(pos)
+                hdr = fp.read(8)
+                if len(hdr) < 8:
+                    break
+                asize, atype = struct.unpack('>I4s', hdr)
+                if asize == 1:
+                    ext = fp.read(8)
+                    if len(ext) < 8:
+                        break
+                    asize = struct.unpack('>Q', ext)[0]
+                elif asize == 0:
+                    asize = sz - pos
+                name = atype.decode('latin1', 'replace')
+                atoms.append(name)
+                if name == 'moov' and moov_off is None:
+                    moov_off, moov_sz = pos, asize
+                if asize < 8:
+                    break
+                pos += asize
+    except OSError:
+        return None
+    moov_pos = 'unknown'
+    if 'moov' in atoms and 'mdat' in atoms:
+        moov_pos = 'front' if atoms.index('moov') < atoms.index('mdat') else 'back'
+    elif 'moov' in atoms:
+        moov_pos = 'front'
+    info = {'moov_pos': moov_pos, 'moov_offset': moov_off, 'moov_size': moov_sz, 'size': sz}
+    _mp4_cache[path] = (stamp, info)
+    return info
+
+def _stream_open(tecl_id, fname, start, end):
+    global _stream_seq
+    now = time.monotonic()
+    with _lock:
+        _stream_seq += 1
+        sid = _stream_seq
+        _active_streams[sid] = {
+            'id': sid, 'teclId': str(tecl_id) if tecl_id is not None else '',
+            'file': fname or '', 'range_start': start, 'range_end': end,
+            'sent': 0, 'started': now, 'last_write': now,
+            'sample_t': now, 'sample_bytes': 0, 'recent_bps': 0.0,
+        }
+    return sid
+
+def _stream_progress(sid, sent, now):
+    with _lock:
+        rec = _active_streams.get(sid)
+        if not rec: return
+        rec['sent'] = sent
+        rec['last_write'] = now
+        dt = now - rec['sample_t']
+        if dt >= 0.35:
+            rec['recent_bps'] = (sent - rec['sample_bytes']) / dt
+            rec['sample_t'] = now
+            rec['sample_bytes'] = sent
+
+def _stream_close(sid):
+    with _lock:
+        _active_streams.pop(sid, None)
+
+def _health(q):
+    now_m = time.monotonic()
+    now_w = time.time()
+    with _lock:
+        ac = _active
+        streams_snap = [dict(v) for v in _active_streams.values()]
+    sp = _speed()
+    streams_out = []
+    for s in streams_snap:
+        el = max(0.001, now_m - s['started'])
+        idle = max(0.0, now_m - s['last_write'])
+        bps = s['recent_bps'] if s['recent_bps'] > 0 else (s['sent'] / el)
+        streams_out.append({
+            'id': s['id'], 'teclId': s['teclId'], 'file': s['file'],
+            'range_start': s['range_start'], 'range_end': s['range_end'],
+            'sent': s['sent'], 'elapsed_s': round(el, 2), 'idle_s': round(idle, 2),
+            'bps': int(bps), 'speed_human': _human(bps) + '/s',
+        })
+    res = {
+        'ok': True, 'ts': round(now_w, 3), 'version': VERSION,
+        'uptime_s': max(0, int(now_w) - STARTED_AT),
+        'active_connections': ac, 'active_video_streams': len(streams_out),
+        'server_speed_bps': int(sp), 'server_speed_human': _human(sp) + '/s',
+        'active_streams': streams_out[:20],
+    }
+    tecl = q.get('teclId', [''])[0]
+    fname = q.get('file', [''])[0]
+    if tecl and fname:
+        d = course_dir(tecl)
+        p = os.path.join(d, 'videos', fname) if d else None
+        exists = bool(p and os.path.isfile(p))
+        layout = _mp4_layout(p) if exists else None
+        dur = _duration_for(tecl, fname) if exists else None
+        sz = layout['size'] if layout else (os.path.getsize(p) if exists else 0)
+        avg_bps = int(sz / dur) if (sz and dur and dur > 0) else None
+        f_streams = [s for s in streams_out if s['teclId'] == str(tecl) and s['file'] == fname]
+        with _lock:
+            st = dict(_stutter.get((str(tecl), fname), {}))
+        if st:
+            st.pop('episodes', None)
+        res['file'] = {
+            'teclId': str(tecl), 'file': fname, 'exists': exists,
+            'size': sz, 'duration_s': dur, 'avg_bitrate_bps': avg_bps,
+            'avg_bitrate_human': (_human(avg_bps) + '/s') if avg_bps else None,
+            'moov_pos': layout['moov_pos'] if layout else None,
+            'moov_offset': layout['moov_offset'] if layout else None,
+            'moov_size': layout['moov_size'] if layout else None,
+            'active_streams': f_streams,
+            'stutter': st or None,
+        }
+    return res
 
 def _record_watch(tecl_id, fname, end, size):
     key = (str(tecl_id), fname)
@@ -324,11 +758,9 @@ def keda_wrap(data): return {'code':None,'data':data,'dataOk':True,'message':Non
 def _courses_info():
     out = []
     for c in load_catalog():
-        d = os.path.join(ROOT, c['dir'])
         info = {'teclId': c['teclId'], 'name': c['name'], 'canvasId': c.get('canvasId'), 'dir': c['dir']}
-        mfp = os.path.join(d, 'manifest.json')
-        if os.path.isfile(mfp):
-            m = json.load(open(mfp, encoding='utf-8'))
+        m = _get_manifest(c['teclId'])
+        if m:
             info['course'] = m.get('course'); info['status'] = 'ready'
             info['sessions'] = len(m.get('sessions', []))
             info['videos'] = sum(len(s.get('channels', [])) for s in m.get('sessions', []))
@@ -343,9 +775,7 @@ def keda_course(cid):
         if str(c['teclId']) == str(cid): return c
     return None
 def keda_manifest(cid):
-    d = course_dir(str(cid))
-    mfp = os.path.join(d, 'manifest.json') if d else None
-    return json.load(open(mfp, encoding='utf-8')) if (mfp and os.path.isfile(mfp)) else {'sessions': []}
+    return _get_manifest(str(cid)) or {'sessions': []}
 def keda_session_for(sid):
     for c in keda_courses():
         if c.get('status') != 'ready': continue
@@ -390,29 +820,100 @@ class H(BaseHTTPRequestHandler):
     def _cors(self):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Headers', 'Range, Content-Type')
-        self.send_header('Access-Control-Allow-Methods', 'GET, POST, OPTIONS')
-        self.send_header('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges')
-    def _json(self, obj, code=200):
+        self.send_header('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS')
+        self.send_header('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, X-Speedtest-Bytes, X-Speedtest-Server-Ts')
+    def _json(self, obj, code=200, nocache=False, head_only=False):
         b = json.dumps(obj, ensure_ascii=False).encode('utf-8')
         self.send_response(code)
         self.send_header('Content-Type', 'application/json; charset=utf-8')
         self.send_header('Content-Length', str(len(b)))
+        if nocache:
+            self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate')
         self._cors(); self.end_headers()
-        self.wfile.write(b)
-    def _file(self, path, kind, tecl_id=None, fname=None):
+        if not head_only:
+            self.wfile.write(b)
+    def _speedtest(self, q, head_only=False):
+        try:
+            if 'bytes' in q:
+                total = int(q['bytes'][0])
+            else:
+                mb = float(q.get('mb', [str(SPEEDTEST_DEFAULT_MB)])[0])
+                total = int(mb * 1024 * 1024)
+        except (ValueError, TypeError):
+            total = int(SPEEDTEST_DEFAULT_MB * 1024 * 1024)
+        total = max(64 * 1024, min(int(SPEEDTEST_MAX_MB * 1024 * 1024), total))
+        try:
+            chunk_kb = int(q.get('chunk_kb', ['64'])[0])
+        except (ValueError, TypeError):
+            chunk_kb = 64
+        chunk_sz = max(16 * 1024, min(256 * 1024, chunk_kb * 1024))
+        self.send_response(200)
+        self.send_header('Content-Type', 'application/octet-stream')
+        self.send_header('Content-Length', str(total))
+        self.send_header('Cache-Control', 'no-store, no-cache, must-revalidate')
+        self.send_header('X-Speedtest-Bytes', str(total))
+        self.send_header('X-Speedtest-Server-Ts', '%.3f' % time.time())
+        self._cors(); self.end_headers()
+        if head_only:
+            return
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            self.connection.settimeout(WRITE_TIMEOUT)
+        except Exception:
+            pass
+        buf = _SPEEDTEST_BUF
+        buf_len = len(buf)
+        remaining = total
+        off = 0
+        try:
+            while remaining > 0:
+                n = min(chunk_sz, remaining, buf_len - off)
+                self.wfile.write(buf[off:off + n])
+                remaining -= n
+                off = (off + n) % buf_len
+        except (BrokenPipeError, ConnectionResetError, socket.timeout):
+            self.close_connection = True
+        finally:
+            try: self.connection.settimeout(None)
+            except Exception: pass
+    def _file(self, path, kind, tecl_id=None, fname=None, head_only=False):
         if not path or not os.path.isfile(path):
-            self._json({'error': 'not found', 'path': str(path)}, 404); return
+            self._json({'error': 'not found', 'path': str(path)}, 404, head_only=head_only); return
         size = os.path.getsize(path)
         rng = self.headers.get('Range')
         partial = bool(rng) and kind == 'videos'
+        layout = _mp4_layout(path) if kind == 'videos' else None
         start, end = 0, size - 1
         if partial:
-            m = re.match(r'bytes=(\d*)-(\d*)', rng)
+            m = re.match(r'bytes=(\d*)-(\d*)', rng.strip())
             if m:
-                if m.group(1): start = int(m.group(1))
-                if m.group(2): end = int(m.group(2))
-                start = max(0, min(start, size - 1))
-                end   = min(end, size - 1)
+                s1, s2 = m.group(1), m.group(2)
+                if s1 == '' and s2 != '':
+                    n = int(s2)
+                    start = max(0, size - n)
+                    end = size - 1
+                else:
+                    if s1: start = int(s1)
+                    if s2:
+                        end = min(int(s2), size - 1)
+                    else:
+                        if start == 0:
+                            if layout and layout.get('moov_pos') == 'back':
+                                cap = OPEN_RANGE_BACK_HEAD
+                            elif layout and layout.get('moov_pos') == 'front' and layout.get('moov_size'):
+                                need = (layout.get('moov_offset') or 0) + layout['moov_size'] + 512 * 1024
+                                cap = max(OPEN_RANGE_HEAD, min(6 * 1024 * 1024, need))
+                            else:
+                                cap = OPEN_RANGE_HEAD
+                        else:
+                            cap = OPEN_RANGE_CAP
+                        end = min(size - 1, start + cap - 1)
+                if start >= size or end < start:
+                    self.send_response(416)
+                    self.send_header('Content-Range', 'bytes */%d' % size)
+                    self.send_header('Content-Length', '0')
+                    self._cors(); self.end_headers()
+                    return
         length = end - start + 1 if partial else size
         self.send_response(206 if partial else 200)
         self.send_header('Content-Type', CTYPE[kind])
@@ -420,78 +921,95 @@ class H(BaseHTTPRequestHandler):
         if partial: self.send_header('Content-Range', 'bytes %d-%d/%d' % (start, end, size))
         self.send_header('Content-Length', str(length))
         self._cors(); self.end_headers()
+        if head_only:
+            return
         if kind == 'videos' and tecl_id:
             _record_watch(tecl_id, fname, end, size)
             _infer_rebuffer(tecl_id, fname, start, end)
-        if kind == 'videos': ensure_warm(path)   # first play auto-warms the whole file into page cache
-        with open(path, 'rb') as f:
-            if partial:
-                f.seek(start)
-                _bump_seek()
-                # fast-seek: warm the seek point + 64MB ahead into page cache
-                try: os.posix_fadvise(f.fileno(), start, min(LOOKAHEAD, size - start), FADV_WILLNEED)
+        sid = _stream_open(tecl_id, fname, start, end) if kind == 'videos' else None
+        try:
+            with open(path, 'rb') as f:
+                if partial:
+                    f.seek(start)
+                    _bump_seek()
+                    try: os.posix_fadvise(f.fileno(), start, min(LOOKAHEAD, size - start), FADV_WILLNEED)
+                    except Exception: pass
+                    # If moov is at EOF and browser just probed offset 0, pre-warm tail moov!
+                    if start == 0 and layout and layout.get('moov_pos') == 'back' and layout.get('moov_offset') and layout.get('moov_size'):
+                        try:
+                            os.posix_fadvise(f.fileno(), layout['moov_offset'], min(layout['moov_size'], 16 * 1024 * 1024), FADV_WILLNEED)
+                        except Exception:
+                            pass
+                else:
+                    try: os.posix_fadvise(f.fileno(), 0, min(LOOKAHEAD, length), FADV_SEQ)
+                    except Exception: pass
+                try:
+                    if kind == 'videos':
+                        self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                        self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, VIDEO_SNDBUF)
+                    self.connection.settimeout(WRITE_TIMEOUT)
                 except Exception: pass
-            else:
-                try: os.posix_fadvise(f.fileno(), 0, length, FADV_SEQ)
-                except Exception: pass
-            # prompt abort: a cut-off request (rapid drag) stops after WRITE_TIMEOUT
-            try: self.connection.settimeout(WRITE_TIMEOUT)
-            except Exception: pass
-            remaining = length
-            sent = 0
-            report_bytes = 0
-            started = report_at = time.monotonic()
-            outcome = 'complete'
-            try:
-                while remaining > 0:
-                    chunk = f.read(min(1024*1024, remaining))
-                    if not chunk:
-                        outcome = 'short_read'
-                        self.close_connection = True
-                        break
-                    self.wfile.write(chunk)
-                    _record_served(len(chunk))
-                    sent += len(chunk)
-                    remaining -= len(chunk)
-                    now = time.monotonic()
-                    if kind == 'videos' and now - report_at >= 15:
-                        _log_event('transfer_window', teclId=tecl_id, file=fname, seconds=round(now-report_at, 3), bytes=sent-report_bytes, bytes_per_second=round((sent-report_bytes)/(now-report_at)))
-                        report_at, report_bytes = now, sent
-            except (BrokenPipeError, ConnectionResetError, socket.timeout):
-                _bump_aborted()   # client cut us off (seeked again) - clean shutdown
-                outcome = 'interrupted'
-                self.close_connection = True
-            finally:
-                if kind == 'videos':
-                    elapsed = time.monotonic()-started
-                    _log_event('transfer_end', teclId=tecl_id, file=fname, range_start=start, range_end=end, bytes=sent, seconds=round(elapsed, 3), bytes_per_second=round(sent/elapsed) if elapsed else 0, outcome=outcome if remaining else 'complete')
-                try: self.connection.settimeout(None)
-                except Exception: pass
-    def _static(self, path):
+                remaining = length
+                sent = 0
+                report_bytes = 0
+                started = report_at = time.monotonic()
+                outcome = 'complete'
+                try:
+                    while remaining > 0:
+                        chunk = f.read(min(STREAM_CHUNK, remaining))
+                        if not chunk:
+                            outcome = 'short_read'
+                            self.close_connection = True
+                            break
+                        self.wfile.write(chunk)
+                        _record_served(len(chunk))
+                        sent += len(chunk)
+                        remaining -= len(chunk)
+                        now = time.monotonic()
+                        if sid is not None:
+                            _stream_progress(sid, sent, now)
+                        if kind == 'videos' and now - report_at >= 15:
+                            _log_event('transfer_window', teclId=tecl_id, file=fname, seconds=round(now-report_at, 3), bytes=sent-report_bytes, bytes_per_second=round((sent-report_bytes)/(now-report_at)))
+                            report_at, report_bytes = now, sent
+                except (BrokenPipeError, ConnectionResetError, socket.timeout):
+                    _bump_aborted()   # client cut us off (seeked again) - clean shutdown
+                    outcome = 'interrupted'
+                    self.close_connection = True
+                finally:
+                    if kind == 'videos':
+                        elapsed = time.monotonic()-started
+                        _log_event('transfer_end', teclId=tecl_id, file=fname, range_start=start, range_end=end, bytes=sent, seconds=round(elapsed, 3), bytes_per_second=round(sent/elapsed) if elapsed else 0, outcome=outcome if remaining else 'complete')
+                    try: self.connection.settimeout(None)
+                    except Exception: pass
+        finally:
+            if sid is not None:
+                _stream_close(sid)
+    def _static(self, path, head_only=False):
         rel = path.lstrip('/')
         if rel == '': rel = 'index.html'
         base = os.path.normpath(FRONTEND)
         full = os.path.normpath(os.path.join(FRONTEND, rel))
         if not (full == base or full.startswith(base + os.sep)):
-            self._json({'error': 'forbidden'}, 403); return
+            self._json({'error': 'forbidden'}, 403, head_only=head_only); return
         if os.path.isdir(full): full = os.path.join(full, 'index.html')
         if os.path.isfile(full):
             ext = os.path.splitext(full)[1].lower()
-            self._send_static(full, EXT_CT.get(ext, 'application/octet-stream')); return
+            self._send_static(full, EXT_CT.get(ext, 'application/octet-stream'), head_only=head_only); return
         if '.' not in os.path.basename(rel):
             idx = os.path.join(FRONTEND, 'index.html')
             if os.path.isfile(idx):
-                self._send_static(idx, 'text/html; charset=utf-8'); return
-        self._json({'error': 'not found', 'path': path}, 404)
-    def _send_static(self, full, ct):
+                self._send_static(idx, 'text/html; charset=utf-8', head_only=head_only); return
+        self._json({'error': 'not found', 'path': path}, 404, head_only=head_only)
+    def _send_static(self, full, ct, head_only=False):
         size = os.path.getsize(full)
         self.send_response(200)
         self.send_header('Content-Type', ct)
         self.send_header('Content-Length', str(size))
         self.send_header('Cache-Control', 'no-cache')
         self._cors(); self.end_headers()
-        with open(full, 'rb') as f:
-            self.wfile.write(f.read())
+        if not head_only:
+            with open(full, 'rb') as f:
+                self.wfile.write(f.read())
     def _keda_static(self, rel):
         if rel in ('', '/'): rel = 'index.html'
         f = os.path.normpath(os.path.join(UI_DIR, rel))
@@ -575,31 +1093,54 @@ class H(BaseHTTPRequestHandler):
     def do_OPTIONS(self):
         self.send_response(204); self._cors()
         self.send_header('Content-Length', '0'); self.end_headers()
-    def do_GET(self):
+    def do_HEAD(self):
         _bump_active(1); _record_req()
-        try: self._do_get()
+        try: self._do_get(head_only=True)
         except (BrokenPipeError, ConnectionResetError): pass
         finally: _bump_active(-1)
-    def _do_get(self):
+    def do_GET(self):
+        _bump_active(1); _record_req()
+        try: self._do_get(head_only=False)
+        except (BrokenPipeError, ConnectionResetError): pass
+        finally: _bump_active(-1)
+    def _do_get(self, head_only=False):
         path = unquote(self.path.split('?')[0])
         qs = self.path.split('?')[1] if '?' in self.path else ''
         q = parse_qs(qs)
         if path in ('/', ''):
-            self._static('/index.html'); return
+            self._static('/index.html', head_only=head_only); return
+        if path in ('/speedtest', '/speedtest/'):
+            self._static('/speedtest.html', head_only=head_only); return
+        if path in ('/bookmarks', '/bookmarks/'):
+            self._static('/bookmarks.html', head_only=head_only); return
+        if path == '/api/ping':
+            with _lock:
+                ac, avs = _active, len(_active_streams)
+            self._json({'ok': True, 'ts': round(time.time(), 3), 'version': VERSION,
+                        'active_connections': ac, 'active_video_streams': avs},
+                       nocache=True, head_only=head_only); return
+        if path == '/api/speedtest':
+            self._speedtest(q, head_only=head_only); return
+        if path == '/api/health':
+            self._json(_health(q), nocache=True, head_only=head_only); return
         if path == '/api/version':
             self._json({'version': VERSION, 'pid': os.getpid(), 'started': STARTED_AT,
                         'write_timeout': WRITE_TIMEOUT, 'lookahead_mb': LOOKAHEAD // (1024*1024),
-                        'root': ROOT}); return
+                        'stream_chunk_kb': STREAM_CHUNK // 1024,
+                        'open_range_cap_mb': OPEN_RANGE_CAP // (1024*1024),
+                        'root': ROOT}, nocache=True, head_only=head_only); return
         if path.startswith(UI_PREFIX):
             self._keda_static(path[len(UI_PREFIX):]); return
         if path.startswith(API_PREFIX):
             self._keda_api(path, q, 'GET'); return
         if path in ('/index.json', '/api/courses'):
-            self._json({'source': 'head2 huanYuan backend', 'host': HOST, 'port': PORT, 'courses': _courses_info()}); return
-        if path == '/api/stats': self._json(_stats()); return
-        if path == '/api/history': self._json(_history()); return
-        if path == '/api/progress': self._json(_prog_view()); return
-        if path == '/api/stutter': self._json(_stutter_view()); return
+            self._json({'source': 'local huanYuan backend', 'host': HOST, 'port': PORT, 'courses': _courses_info()}, head_only=head_only); return
+        if path == '/api/stats': self._json(_stats(), nocache=True, head_only=head_only); return
+        if path == '/api/history': self._json(_history(), head_only=head_only); return
+        if path == '/api/progress': self._json(_prog_view(), nocache=True, head_only=head_only); return
+        if path == '/api/prefs': self._json(_prefs_view(), nocache=True, head_only=head_only); return
+        if path == '/api/bookmarks': self._json(_bookmarks_view(q), nocache=True, head_only=head_only); return
+        if path == '/api/stutter': self._json(_stutter_view(), nocache=True, head_only=head_only); return
         m = WARM_RE.match(path)
         if m:
             tecl, fname = m.group(1), m.group(2)
@@ -607,43 +1148,42 @@ class H(BaseHTTPRequestHandler):
             p = os.path.join(d, 'videos', fname) if d else None
             if p and os.path.isfile(p):
                 started = ensure_warm(p)
-                self._json({'warming': True, 'started': started, 'file': fname, 'warmed_files': len(_warmed)}); return
-            self._json({'error': 'not found', 'file': fname}, 404); return
+                self._json({'warming': True, 'started': started, 'file': fname, 'warmed_files': len(_warmed)}, head_only=head_only); return
+            self._json({'error': 'not found', 'file': fname}, 404, head_only=head_only); return
 
         m = COURSE_RE.match(path)
         if m:
-            d = course_dir(m.group(1))
-            mfp = os.path.join(d, 'manifest.json') if d else None
-            if mfp and os.path.isfile(mfp):
-                self._json(json.load(open(mfp, encoding='utf-8'))); return
-            self._json({'error': 'no manifest yet (still downloading?)'}, 404); return
+            man = _get_manifest(m.group(1))
+            if man is not None:
+                self._json(man, head_only=head_only); return
+            self._json({'error': 'no manifest yet (still downloading?)'}, 404, head_only=head_only); return
         m = SLIDES_RE.match(path)
         if m:
             tecl, label = m.group(1), m.group(2)
             d = course_dir(tecl)
-            if not d: self._json({'error': 'unknown teclId'}, 404); return
+            if not d: self._json({'error': 'unknown teclId'}, 404, head_only=head_only); return
             idx = os.path.join(d, 'slides', label, 'index.json')
             if not os.path.isfile(idx):
-                self._json({'error': 'no slides', 'label': label}, 404); return
-            self._file(idx, 'slides') if False else None
+                self._json({'error': 'no slides', 'label': label}, 404, head_only=head_only); return
             try:
                 with open(idx, 'rb') as f: body = f.read()
             except OSError as e:
-                self._json({'error': str(e)}, 500); return
+                self._json({'error': str(e)}, 500, head_only=head_only); return
             self.send_response(200)
             self.send_header('Content-Type', 'application/json; charset=utf-8')
             self.send_header('Content-Length', str(len(body)))
             self.send_header('Cache-Control', 'no-cache')
-            self._cors(); self.end_headers(); self.wfile.write(body)
+            self._cors(); self.end_headers()
+            if not head_only: self.wfile.write(body)
             return
 
         m = MEDIA_RE.match(path)
         if m:
             tecl, kind, fname = m.group(1), m.group(2), m.group(3)
             d = course_dir(tecl)
-            if not d: self._json({'error': 'unknown teclId'}, 404); return
-            self._file(os.path.join(d, kind, fname), kind, tecl, fname); return
-        self._static(path)
+            if not d: self._json({'error': 'unknown teclId'}, 404, head_only=head_only); return
+            self._file(os.path.join(d, kind, fname), kind, tecl, fname, head_only=head_only); return
+        self._static(path, head_only=head_only)
     def do_POST(self):
         path = unquote(self.path.split('?')[0])
         if path == '/api/progress':
@@ -653,6 +1193,34 @@ class H(BaseHTTPRequestHandler):
             except Exception: payload = None
             ok = _merge_prog(payload)
             self._json({'ok': ok, 'saved': ok}); return
+        if path == '/api/prefs':
+            n = int(self.headers.get('Content-Length', 0) or 0)
+            body = self.rfile.read(n) if n else b''
+            try: payload = json.loads(body.decode('utf-8'))
+            except Exception: payload = None
+            ok = _merge_prefs(payload)
+            self._json({'ok': ok, 'prefs': _prefs_view()}); return
+        if path == '/api/bookmarks':
+            n = int(self.headers.get('Content-Length', 0) or 0)
+            body = self.rfile.read(n) if n else b''
+            try: payload = json.loads(body.decode('utf-8'))
+            except Exception: payload = None
+            if isinstance(payload, dict) and payload.get('action') == 'delete':
+                ok = _delete_bookmark(str(payload.get('id') or ''))
+                self._json({'ok': ok, 'deleted': ok}, 200 if ok else 404); return
+            res, err = _upsert_bookmark(payload)
+            if err:
+                self._json({'ok': False, 'error': err}, 400); return
+            self._json(res); return
+        if path == '/api/bookmarks/delete':
+            n = int(self.headers.get('Content-Length', 0) or 0)
+            body = self.rfile.read(n) if n else b''
+            try: payload = json.loads(body.decode('utf-8'))
+            except Exception: payload = {}
+            q = parse_qs(self.path.split('?')[1] if '?' in self.path else '')
+            bid = (payload.get('id') if isinstance(payload, dict) else None) or q.get('id', [''])[0]
+            ok = _delete_bookmark(str(bid or ''))
+            self._json({'ok': ok, 'deleted': ok}, 200 if ok else 404); return
         if path == '/api/telemetry':
             n = int(self.headers.get('Content-Length', 0) or 0)
             body = self.rfile.read(n) if n else b''
@@ -680,6 +1248,19 @@ class H(BaseHTTPRequestHandler):
         if path.startswith(API_PREFIX):
             self._keda_api(path, parse_qs(self.path.split('?')[1] if '?' in self.path else ''), 'POST'); return
         self._json({'error': 'not found'}, 404)
+    def do_DELETE(self):
+        path = unquote(self.path.split('?')[0])
+        if path == '/api/bookmarks':
+            q = parse_qs(self.path.split('?')[1] if '?' in self.path else '')
+            bid = q.get('id', [''])[0]
+            if not bid:
+                n = int(self.headers.get('Content-Length', 0) or 0)
+                if n:
+                    try: bid = (json.loads(self.rfile.read(n).decode('utf-8')) or {}).get('id', '')
+                    except Exception: bid = ''
+            ok = _delete_bookmark(str(bid or ''))
+            self._json({'ok': ok, 'deleted': ok}, 200 if ok else 404); return
+        self._json({'error': 'not found'}, 404)
     def log_message(self, fmt, *args): pass
 
 class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
@@ -689,12 +1270,19 @@ class ThreadingHTTPServer(socketserver.ThreadingMixIn, HTTPServer):
 if __name__ == '__main__':
     print('huanYuan backend v%s on http://%s:%d  (root=%s)' % (VERSION, HOST, PORT, ROOT), flush=True)
     print('  /            player page (frontend/index.html)', flush=True)
-    print('  /api/version   build/pid/timeout introspection', flush=True)
+    print('  /bookmarks   course timestamp bookmarks overview page', flush=True)
+    print('  /speedtest   standalone Windows tunnel speedtest page', flush=True)
+    print('  /api/bookmarks (GET/POST/DELETE) persistent timestamp bookmarks', flush=True)
+    print('  /api/ping    low-latency tunnel/backend liveness & RTT', flush=True)
+    print('  /api/speedtest incompressible streaming speedtest payload', flush=True)
+    print('  /api/health  live active-stream & MP4 moov diagnostics', flush=True)
+    print('  /api/version build/pid/timeout introspection', flush=True)
     print('  /api/stats   speed + traffic + seek/abort counters', flush=True)
     print('  /api/history DEPRECATED byte-range guess (use /api/progress)', flush=True)
     print('  /api/stutter stutter awareness (A client + B server)', flush=True)
     print('  /api/telemetry (POST) player buffer state + frontend timing', flush=True)
-    print('  /api/warm      pre-warm a whole file into page cache (call on selection)', flush=True)
-    print('  fast-seek: WILLNEED %dMB read-ahead + %gs write timeout' % (LOOKAHEAD // (1024*1024), WRITE_TIMEOUT), flush=True)
-    print('  multi-speed: TCP flow control + aggressive page-cache warming', flush=True)
+    print('  /api/warm      pre-warm a whole file into page cache (manual)', flush=True)
+    print('  anti-HOL: %dKB chunks + %dKB SNDBUF + open-range cap (%dKB back / %dMB head / %dMB body)' % (
+        STREAM_CHUNK // 1024, VIDEO_SNDBUF // 1024, OPEN_RANGE_BACK_HEAD // 1024,
+        OPEN_RANGE_HEAD // (1024*1024), OPEN_RANGE_CAP // (1024*1024)), flush=True)
     ThreadingHTTPServer((HOST, PORT), H).serve_forever()

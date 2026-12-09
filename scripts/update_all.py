@@ -14,9 +14,9 @@
   - 缺频道  : manifest 里该频道 file 不存在或大小为 0
   - 缺字幕  : subtitles/<label>.srt 不存在或为空
   - 缺节点  : subtitles/<label>.nodes.json 不存在 → 交给 backend/fetch_nodes.py
-  - 已下完的 mp4（存在且无 .part）不会重下；未下完的 .part 继续 Range 断点续传
+  - 已有完整 MP4 跳过；.part 支持 Range 续传，新文件索引前置验证通过后才发布
 """
-import argparse, base64, json, os, re, subprocess, sys, time, urllib.error, urllib.request
+import argparse, base64, json, os, re, shutil, struct, subprocess, sys, tempfile, time, urllib.error, urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BASE = 'https://v.sjtu.edu.cn/jy-application-resourcemanage'
@@ -129,6 +129,60 @@ def human(n):
         n /= 1024.0
 
 
+def mp4_faststart(path):
+    """检查顶层 MP4 box 边界，返回 moov 是否在第一个 mdat 之前。"""
+    offsets = {}
+    with open(path, 'rb') as f:
+        end = os.fstat(f.fileno()).st_size
+        offset = 0
+        while offset < end:
+            f.seek(offset)
+            header = f.read(8)
+            if len(header) != 8:
+                raise ValueError('MP4 box 头不完整')
+            size, kind = struct.unpack('>I4s', header)
+            header_size = 8
+            if size == 1:
+                large_size = f.read(8)
+                if len(large_size) != 8:
+                    raise ValueError('MP4 box 长度不完整')
+                size = struct.unpack('>Q', large_size)[0]
+                header_size = 16
+            elif size == 0:
+                size = end - offset
+            if size < header_size or offset + size > end:
+                raise ValueError('MP4 box 超出文件范围')
+            offsets.setdefault(kind, offset)
+            offset += size
+    if b'moov' not in offsets or b'mdat' not in offsets:
+        raise ValueError('MP4 缺少索引或媒体数据')
+    return offsets[b'moov'] < offsets[b'mdat']
+
+
+def publish_mp4(part, dest):
+    if mp4_faststart(part):
+        os.replace(part, dest)
+        return os.path.getsize(dest)
+    bundled = os.path.join(ROOT, 'ffmpeg-7.0.2-amd64-static', 'ffmpeg')
+    ffmpeg = os.environ.get('VOD_FFMPEG') or (bundled if os.access(bundled, os.X_OK) else shutil.which('ffmpeg'))
+    if not ffmpeg:
+        raise RuntimeError('找不到 ffmpeg，可通过 VOD_FFMPEG 指定路径')
+    fd, staged = tempfile.mkstemp(prefix='.vod-faststart-', suffix='.mp4', dir=os.path.dirname(dest))
+    os.close(fd)
+    try:
+        subprocess.run([ffmpeg, '-nostdin', '-v', 'error', '-y', '-i', part,
+                        '-map', '0', '-c', 'copy', '-movflags', '+faststart', staged], check=True)
+        if not mp4_faststart(staged):
+            raise RuntimeError('MP4 索引前置验证失败')
+        os.chmod(staged, os.stat(part).st_mode & 0o777)
+        os.replace(staged, dest)
+        os.unlink(part)
+    finally:
+        if os.path.exists(staged):
+            os.unlink(staged)
+    return os.path.getsize(dest)
+
+
 def download_file(url, dest, retries=10):
     """已存在且无 .part → 跳过；有 .part → Range 续传。"""
     tmp = dest + '.part'
@@ -144,11 +198,17 @@ def download_file(url, dest, retries=10):
             req = urllib.request.Request(url, headers=headers)
             with DIRECT.open(req, timeout=120) as r:
                 status = r.status
-                total = r.headers.get('Content-Length')
-                total = int(total) + have if total else None
-                mode = 'ab' if (status == 206 and have) else 'wb'
-                if status == 200 and have:
+                if status == 206:
+                    span = re.fullmatch(r'bytes (\d+)-(\d+)/(\d+)', r.headers.get('Content-Range', ''))
+                    if not span or int(span.group(1)) != have or int(span.group(2)) != int(span.group(3)) - 1:
+                        raise ValueError('服务端返回的续传范围不完整')
+                    total = int(span.group(3))
+                    mode = 'ab'
+                else:
                     have = 0
+                    length = r.headers.get('Content-Length')
+                    total = int(length) if length else None
+                    mode = 'wb'
                 with open(tmp, mode) as f:
                     while True:
                         chunk = r.read(1024 * 1024)
@@ -161,14 +221,19 @@ def download_file(url, dest, retries=10):
                                                                human(total), have * 100 // total),
                                   end='', flush=True)
             print('', flush=True)
-            if os.path.isfile(tmp):
-                os.replace(tmp, dest)
-            return os.path.getsize(dest)
+            if total is not None and have != total:
+                raise IOError('下载长度与响应头不符')
+            break
         except Exception as e:
+            if isinstance(e, urllib.error.HTTPError) and e.code == 416 and have:
+                if e.headers.get('Content-Range') == 'bytes */%d' % have:
+                    break
             wait = min(120, 2 ** attempt)
             print('\n      retry %d/%d after %ds: %s' % (attempt + 1, retries, wait, e), flush=True)
             time.sleep(wait)
-    raise RuntimeError('下载失败: %s' % dest)
+    else:
+        raise RuntimeError('下载失败: %s' % dest)
+    return publish_mp4(tmp, dest)
 
 
 def make_label(week, when, sid):
@@ -193,7 +258,9 @@ def scan_missing(d, entry):
     """本地已有 entry 里缺文件的频道。"""
     out = []
     for ch in entry.get('channels') or []:
-        p = ch.get('file') or channel_path(d, entry.get('label', ''), ch.get('channel', ''))
+        filename = os.path.basename(ch.get('file') or '')
+        p = (os.path.join(d, 'videos', filename) if filename else
+             channel_path(d, entry.get('label', ''), ch.get('channel', '')))
         if not os.path.isfile(p) or os.path.getsize(p) == 0 or os.path.isfile(p + '.part'):
             out.append(ch)
     return out

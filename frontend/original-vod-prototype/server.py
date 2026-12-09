@@ -9,15 +9,17 @@ v2：不再自己实现科达接口——全部反代到 18080（backend/server.
   GET  /jy-application-resourcemanage-ui/* → 本地静态（ROOT 内，防目录穿越）
   其余（含 /jy-application-resourcemanage*）→ 反代 BACKEND，响应流式转发
 """
-import http.server, socketserver, mimetypes, pathlib, urllib.request, urllib.error
+import http.server, socketserver, mimetypes, pathlib, urllib.request, urllib.error, os
 
 ROOT    = pathlib.Path(__file__).parent
-BACKEND = 'http://127.0.0.1:18080'
+BACKEND_PORT = int(os.environ.get('VOD_PORT', '18080'))
+FRONT_PORT   = int(os.environ.get('VOD_FRONT_PORT', '18766'))
+BACKEND = 'http://127.0.0.1:%d' % BACKEND_PORT
 PREFIX  = '/jy-application-resourcemanage-ui/'
 CSP = ("default-src 'self' data: blob: http://127.0.0.1:18080; "
        "connect-src 'self' http://127.0.0.1:18080; media-src 'self' blob: http://127.0.0.1:18080; "
        "img-src 'self' data: blob: http://127.0.0.1:18080; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; "
-       "style-src 'self' 'unsafe-inline'; worker-src 'self' blob:")
+       "style-src 'self' 'unsafe-inline'; worker-src 'self' blob:").replace('http://127.0.0.1:18080', BACKEND)
 
 class Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
@@ -110,5 +112,5 @@ class H(http.server.BaseHTTPRequestHandler):
     def log_message(self, fmt, *args): pass
 
 if __name__ == '__main__':
-    print('Original VOD SPA host (proxy -> %s) on http://127.0.0.1:18766/' % BACKEND, flush=True)
-    Server(('127.0.0.1', 18766), H).serve_forever()
+    print('Original VOD SPA host (proxy -> %s) on http://127.0.0.1:%d/' % (BACKEND, FRONT_PORT), flush=True)
+    Server(('127.0.0.1', FRONT_PORT), H).serve_forever()

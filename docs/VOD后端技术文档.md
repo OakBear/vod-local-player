@@ -504,3 +504,15 @@ curl -s  127.0.0.1:18080/api/progress
 
 > 注意：这是「预生成图片」而不是实时转码，所以新增/重下一节课后要跑一次
 > `python3 scripts/emit_all_slides.py --course <dir>`（幂等，已导出的跳过）。
+
+
+### 2026-12-09 维护（v1.9 链路优化、测速/自检、收藏与排版 prefs）
+
+| 类别 | 改动 | 细节 |
+|---|---|---|
+| 防队头阻塞 | 有界开放式 Range + 128 KB 写块 | `bytes=0-` 对 `moov_last` 封顶 `512 KB`（并 `WILLNEED` 预热尾部 `moov`），`moov_first` 至少覆盖 `moov`（≥`3 MB`），中段 `bytes=X-` 封顶 `2 MB`；`STREAM_CHUNK=128 KB`、`TCP_NODELAY=1`、`SO_SNDBUF=256 KB`；取消开流即全文件读盘风暴 |
+| 测速与健康 | `/api/ping`、`/api/speedtest`、`/api/health`、`/speedtest` | `/api/speedtest` 吐出不可压缩内存随机块（不受 SSH `-C` 压缩影响）；`/api/health` 暴露活跃视频流瞬时速率、1× 平均码率及 `_mp4_layout()`（`moov_pos`）；补全 `do_HEAD` |
+| 收藏持久化 | `/api/bookmarks`、`POST /api/bookmarks/delete`、`DELETE /api/bookmarks`、`/bookmarks` | 落盘 `backend/bookmarks.json`；同一节 `±2 s` 自动去重合并；根据 `catalog.json` + `_get_manifest()` 自动补全课程名与节次序号 |
+| 裁剪与排版 | `/api/prefs` | 落盘 `backend/prefs.json`；按 `<teclId>:<chKey>` 存裁剪矩形，按 `<teclId>` 存双窗口归一化布局与 `z` 序；支持时间戳防乱序与 `{reset:true}` 清除 |
+| 下载校验 | `scripts/update_all.py` | 下载完成后自动用 `mp4_faststart()` 检查 `moov` 位置，在尾部时调用 `ffmpeg -c copy -movflags +faststart` 无损前置后再原子发布；校验 206 `Content-Range` |
+| SPA 宿主 | `frontend/original-vod-prototype/server.py` | 支持 `VOD_PORT` / `VOD_FRONT_PORT` 环境变量并动态替换 CSP 端口 |

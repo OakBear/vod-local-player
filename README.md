@@ -62,13 +62,15 @@ backend/vodctl.py start
    │  SSH 隧道：-L 18080:127.0.0.1:18080   -L 18766:127.0.0.1:18766
    ▼
 服务器
-├─ 18080  backend/server.py            主服务
+├─ 18080  backend/server.py            主服务（v1.9）
 │    /                   极简播放器（frontend/index.html，单文件无构建）
-│    /api/*              目录 / 统计 / 进度 / 卡顿 / 版本
-│    /media/*            视频流（Range/206 + fadvise 预读 64 MB）
+│    /speedtest          独立 SSH 隧道测速与健康检查页（frontend/speedtest.html）
+│    /bookmarks          课程时间戳收藏夹总览页（frontend/bookmarks.html）
+│    /api/*              目录 / 测速 / 健康 / 进度 / 收藏 / 裁剪排版 / 卡顿 / 版本
+│    /media/*            视频流（防队头阻塞有界 206 + fadvise 预读）
 │    /jy-application-resourcemanage*   平台 SPA 的适配层（把平台接口映射到本地文件）
 └─ 18766  frontend/original-vod-prototype/server.py   薄宿主
-     静态托管平台原版 SPA + 其余请求反代回 18080
+     静态托管平台原版 SPA；其余请求反代回 18080（支持 VOD_PORT / VOD_FRONT_PORT）
 ```
 
 - 两服务都只用标准库：`http.server` + `ThreadingMixIn`，Python 3.6+ 即可跑，无第三方依赖。
@@ -79,7 +81,8 @@ backend/vodctl.py start
 ```
 backend/    server.py（主服务）、vodctl.py（启停）、fix_progress.py（进度修复）、
             run.sh / start-all.sh（薄包装）、fetch_nodes.py（抓 PPT 节点）
-frontend/   index.html（播放器单文件）、original-vod-prototype/（SPA 薄宿主）
+frontend/   index.html（播放器单文件）、speedtest.html（独立测速页）、
+            bookmarks.html（课程收藏总览页）、original-vod-prototype/（SPA 薄宿主）
 scripts/    update_all.py（增量下载）、mint_vod_token.py（换 token）、ppt_to_pdf.py（课件→PDF）
 docs/       VOD后端技术文档.md、VOD前端技术文档.md、architecture-legacy.md（早期设计笔记）
 examples/   manifest.example.json（数据契约示例）
@@ -109,14 +112,18 @@ examples/   manifest.example.json（数据契约示例）
 
 | 方法 | 路径 | 用途 |
 |---|---|---|
-| GET | `/api/version` | 版本 / pid / 写超时 / 预读窗口（判断跑的是不是磁盘上的代码） |
-| GET | `/api/courses` | 课程目录 |
+| GET | `/api/version` | 版本 / pid / 写超时 / 分片上限（判断跑的是不是磁盘上的代码） |
+| GET | `/api/ping` | 低延迟探活与 RTT / 活跃连接数 |
+| GET | `/api/speedtest?mb=8` | 不可压缩内存流（绕开 SSH `-C` 压缩，实测客户端真实吞吐） |
+| GET | `/api/health` | 实时活跃视频流速率、MP4 `moov` 位置、1× 平均码率与卡顿计数 |
+| GET | `/api/courses` | 课程目录（复用 manifest 缓存） |
 | GET | `/api/course/<teclId>` | 单课 manifest（节次、通道、码率） |
-| GET | `/media/<teclId>/<kind>/<file>` | 媒体流，支持 `Range` |
-| GET | `/api/warm/<teclId>/<file>` | 选节即把整文件读进 page cache |
+| GET | `/media/<teclId>/<kind>/<file>` | 媒体流，支持 `Range`（开放区间有界 206 + `128 KB` 写块防队头阻塞） |
+| GET | `/api/warm/<teclId>/<file>` | 手动把整文件读进 page cache |
 | GET | `/api/stats` | 速率 / 流量 / seek / abort / 预热数 |
-| GET | `/api/progress` | 跨设备进度（落盘，带 `ts` 防乱序） |
-| POST | `/api/progress` | 前端上报位置（毫秒时间戳，异常时钟会被钳制） |
+| GET/POST | `/api/progress` | 跨设备进度（落盘，带 `ts` 防乱序） |
+| GET/POST/DELETE | `/api/bookmarks` | 跨节次时间戳收藏（含备注、自动抓取的字幕原文与 PPT 节点，落盘 `bookmarks.json`） |
+| GET/POST | `/api/prefs` | 按课程记忆摄像头核心区域裁剪与双窗口自由排版（落盘 `prefs.json`） |
 | POST | `/api/telemetry` | 播放器诊断：`waiting/stalled`、首帧 `timing` |
 | GET | `/api/stutter` | 卡顿汇总（客户端 A + 服务端 B 推断） |
 
@@ -217,13 +224,29 @@ python3 scripts/ppt_to_pdf.py <课程目录> <课件视频文件> -o 第03周.pd
 **结论**：瓶颈只在隧道，不在服务端。双通道 1× 播放就需要 ≈ 385 KB/s，而隧道中位只有 731 KB/s；
 开到 2× 以上就必然追不上——日志里出现的 2×–12× 倍速，是「还会卡」的第一原因。
 
+## 2026-12 实用增强
+
+1. **防 SSH 单隧道队头阻塞 + 下载自动 `faststart`**：
+   - `scripts/update_all.py` 下载完成自动校验 `moov` 原子位置，若在尾部则无损 `ffmpeg -c copy -movflags +faststart` 前置后再原子发布；
+   - `backend/server.py` v1.9 将开放式 `Range: bytes=start-` 封顶为有界 206 分片（`moov` 在尾时首包 `512 KB`，中段跳跃 `2 MB`），`128 KB` 小块写入 + `TCP_NODELAY` + `256 KB` 回环缓冲，大幅减轻快跳/切节残留流对 SSH 隧道的堵塞。
+2. **客户端真实测速 & 卡顿自检 / 无刷新原位重连**：
+   - 播放器状态栏自带 **`测速` / `自检`** 与独立测速页 **`/speedtest`**，支持跳过前 1 MB 预热段测量真实稳态带宽并给出建议倍速；
+   - 播放卡顿 `>2.5 s` 自动弹出分级诊断（区分 SSH 隧道断开、带宽不足当前倍速、连接假死），支持**每 2 秒自动探活恢复**及控制栏常驻 **`↻ 重连`**（快捷键 **`R`**），断网/换网后无需刷新整页即可恢复音视频与声音。
+3. **时间戳收藏 & 课程收藏总览页（`/bookmarks`）**：
+   - 播放控制栏 **`☆ 收藏`**（快捷键 **`B`**）一键收藏当前秒数并自动抓取当时字幕原文与 PPT 节点，进度条显示金色刻度点，右侧面板可切换「观看历史 / 本节收藏」；
+   - 访问 **`/bookmarks`** 可按课程/节次浏览全部收藏、搜索备注与字幕、行内编辑、点击时间戳直达续播，并一键导出 Markdown 复习提纲。
+4. **按课程记忆的摄像头裁剪 & 双窗口自由排版**：
+   - 控制栏 **`✂ 裁剪`** 可在完整原始画面上框选更小核心矩形并等比例放回原位，按 `(课程, 通道)` 自动记忆；
+   - **`⊞ 排版`** 支持画中画 / 左右并排 / 主左辅右 / 上下分屏预设及两个视频窗口自由拖动、四边/边角缩放与边缘吸附，按课程持久化到 `backend/prefs.json`。
+5. **空白处全局倍速快捷键（无悬浮按钮）**：
+   - 在页面非输入区域按 **`=` / `+`** 加速、**`-`** 减速（覆盖 `0.1×`–`12×` 共 18 档），倍速跨节次、跨课程与刷新自动保持。
+
 ## 已知限制
 
 1. 平台 SPA 的前端资源不随仓库分发（版权与体积），需要你自己从浏览器里取，放到
    `frontend/original-vod-prototype/static/`；不放也能用极简播放器。
-2. MP4 的 `moov` 在文件尾，起播要多一次尾部 Range 请求（预热能抵消大部分）。
-3. 进度是「最后位置」单值，两台设备同时看会互相覆盖。
-4. 适配层只覆盖自己用到的平台接口，收藏 / 笔记 / 提问等未适配。
+2. 进度、收藏与裁剪排版以单用户本地落盘为主，多台设备同时写同一节进度时以最新时间戳为准。
+3. 平台原版 SPA 适配层只覆盖常用播放接口；时间戳收藏、裁剪、测速等功能主要在极简播放器（`18080`）提供。
 
 ## 文档
 
