@@ -512,3 +512,4 @@ flushState()   → fetch(POST /api/progress, {keepalive:true})
 | 时间戳收藏 | 控制栏 **`☆ 收藏`**（快捷键 `B`）自动抓取当前字幕与 PPT 节点并支持行内备注编辑；进度条显示金色刻度点；右侧面板可切「本节收藏」；支持 `/?teclId=...&sid=...&t=...` 链接直达；新增独立页面 `frontend/bookmarks.html`（`/bookmarks`）支持按课程汇总、搜索与 Markdown 导出 |
 | 裁剪与自由排版 | 控制栏 **`✂ 裁剪`** 打开原始全流框选核心区域（`#cropOverlay`），按 `(课程, 通道)` 记忆并等比例居中放回窗口（同时作用于 `<video>` 与 `#pipImg`）；**`⊞ 排版`** 支持四套快捷分屏与双窗口自由拖动、四边/边角缩放及边缘吸附，同步至 `/api/prefs` |
 | 全局倍速快捷键 | 扩展至 `[0.1..12]` 共 18 档；页面非输入区域按 **`=`/`+`** 加速、**`-`** 减速（无悬浮按钮），空白处点击自动释放 `<select>` 焦点；倍速写入 `vod-mini-rate` + `vod-mini-v2` + `/api/progress` 跨视频与刷新保持 |
+| 折叠下载转录 | 右侧课程面板新增默认折叠 `<details id="transcriptFold">`，展开后请求 `/api/transcripts/<teclId>?info=1` 显示份数，支持勾选 TXT/SRT/PPT 节点一键下载 `.zip` |

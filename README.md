@@ -118,6 +118,7 @@ examples/   manifest.example.json（数据契约示例）
 | GET | `/api/health` | 实时活跃视频流速率、MP4 `moov` 位置、1× 平均码率与卡顿计数 |
 | GET | `/api/courses` | 课程目录（复用 manifest 缓存） |
 | GET | `/api/course/<teclId>` | 单课 manifest（节次、通道、码率） |
+| GET | `/api/transcripts/<teclId>.zip` | 打包下载整门课全部转录（`txt/`、`srt/`、合并 `all_transcripts.txt`、可选 `nodes/` 与 `INDEX.txt`） |
 | GET | `/media/<teclId>/<kind>/<file>` | 媒体流，支持 `Range`（开放区间有界 206 + `128 KB` 写块防队头阻塞） |
 | GET | `/api/warm/<teclId>/<file>` | 手动把整文件读进 page cache |
 | GET | `/api/stats` | 速率 / 流量 / seek / abort / 预热数 |
@@ -240,6 +241,8 @@ python3 scripts/ppt_to_pdf.py <课程目录> <课件视频文件> -o 第03周.pd
    - **`⊞ 排版`** 支持画中画 / 左右并排 / 主左辅右 / 上下分屏预设及两个视频窗口自由拖动、四边/边角缩放与边缘吸附，按课程持久化到 `backend/prefs.json`。
 5. **空白处全局倍速快捷键（无悬浮按钮）**：
    - 在页面非输入区域按 **`=` / `+`** 加速、**`-`** 减速（覆盖 `0.1×`–`12×` 共 18 档），倍速跨节次、跨课程与刷新自动保持。
+6. **折叠式课程转录一键打包下载**：
+   - 右侧课程卡片底部默认折叠的 **`▸ 打包下载本课转录`** 可展开并一键导出当前课程全部已转录内容为 `.zip`（支持自由勾选 `TXT` 纯文本 + 合并版 `all_transcripts.txt`、`SRT` 原始字幕与 `PPT` OCR 节点）。
 
 ## 已知限制
 

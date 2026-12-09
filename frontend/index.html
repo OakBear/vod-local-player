@@ -187,7 +187,19 @@ select{color:var(--ink);background:#fff;border:1px solid var(--line);border-radi
 .watch[data-rail] .course-panel{padding:6px 8px;gap:3px;display:grid;grid-template-columns:auto minmax(0,1fr);align-items:center}
 .watch[data-rail] .course-panel label,.watch[data-rail] #courseSel{font-size:10px}
 .watch[data-rail] #courseSel{padding:2px 4px}
-.watch[data-rail] .now,.watch[data-rail] .status{grid-column:1/-1;font-size:10px}
+.watch[data-rail] .now,.watch[data-rail] .status,.watch[data-rail] .course-fold{grid-column:1/-1;font-size:10px}
+.course-fold{border-top:1px dashed var(--line);padding-top:4px;margin-top:2px;font-size:11px;color:var(--muted)}
+.course-fold summary{cursor:pointer;user-select:none;list-style:none;display:flex;align-items:center;gap:5px;color:#4a5d66;font-weight:600}
+.course-fold summary::-webkit-details-marker{display:none}
+.course-fold summary::before{content:"▸";font-size:10px;color:var(--accent);transition:transform .14s}
+.course-fold[open] summary::before{transform:rotate(90deg)}
+.course-fold summary span{margin-left:auto;font-weight:400;color:var(--muted)}
+.fold-body{display:grid;gap:5px;padding-top:6px}
+.fold-opts{display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+.fold-opts label{display:inline-flex;align-items:center;gap:3px;font-weight:400;font-size:inherit;color:var(--ink);cursor:pointer}
+.fold-dl{display:inline-flex;align-items:center;justify-content:center;gap:5px;border:1px solid var(--softline);background:var(--soft);color:#205462;border-radius:6px;padding:4px 8px;font-size:11px;font-weight:600;text-decoration:none}
+.fold-dl:hover{background:#d7eaef;text-decoration:none}
+.fold-dl.disabled{opacity:.5;pointer-events:none}
 .watch[data-rail] .now{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .watch[data-rail] .phead{padding:3px 7px;font-size:10px;line-height:1.25}
 .watch[data-rail] .phead span,.watch[data-rail] .empty{font-size:9px}
@@ -387,6 +399,17 @@ select{color:var(--ink);background:#fff;border:1px solid var(--line);border-radi
             <a class="st-btn" href="/speedtest" target="_blank" rel="noopener" title="打开独立测速页面">↗</a>
           </span>
         </div>
+        <details class="course-fold" id="transcriptFold">
+          <summary>打包下载本课转录<span id="trCount"></span></summary>
+          <div class="fold-body">
+            <div class="fold-opts">
+              <label><input id="trTxt" type="checkbox" checked> TXT 文本</label>
+              <label><input id="trSrt" type="checkbox" checked> SRT 字幕</label>
+              <label><input id="trNodes" type="checkbox"> PPT 节点</label>
+            </div>
+            <a id="trDlLink" class="fold-dl disabled" href="#" download>⬇ 下载全部转录 (.zip)</a>
+          </div>
+        </details>
       </div>
       <div class="side-lists">
         <section class="panel voice-panel" aria-labelledby="voiceHeading">
@@ -1824,7 +1847,33 @@ function updateBookmarkLinks(){
   const href=course?(API===''||API===location.origin?'/bookmarks':API+'/bookmarks')+'?teclId='+encodeURIComponent(course.teclId):'/bookmarks';
   if($('bmPageLink'))$('bmPageLink').href=href;
   if($('bmPanelLink'))$('bmPanelLink').href=href;
+  updateTranscriptDownloadLink();
 }
+function updateTranscriptDownloadLink(){
+  const a=$('trDlLink');if(!a)return;
+  if(!course){a.href='#';a.classList.add('disabled');if($('trCount'))$('trCount').textContent='';return}
+  const txt=$('trTxt')?.checked?'1':'0';
+  const srt=$('trSrt')?.checked?'1':'0';
+  const nodes=$('trNodes')?.checked?'1':'0';
+  const q='?txt='+txt+'&srt='+srt+'&nodes='+nodes;
+  a.href=API+'/api/transcripts/'+encodeURIComponent(course.teclId)+'.zip'+q;
+  a.setAttribute('download',(course.name||'course')+'-transcripts.zip');
+  a.classList.toggle('disabled',txt==='0'&&srt==='0'&&nodes==='0');
+  if($('transcriptFold')?.open)refreshTranscriptCount();
+}
+async function refreshTranscriptCount(){
+  const el=$('trCount');
+  if(!el||!course)return;
+  const cid=course.teclId;
+  try{
+    const r=await fetch(API+'/api/transcripts/'+encodeURIComponent(cid)+'?info=1',{cache:'no-store'});
+    if(!r.ok||!course||String(course.teclId)!==String(cid))return;
+    const d=await r.json();
+    el.textContent=(d.srt_count||0)+' 份';
+  }catch(_){}
+}
+['trTxt','trSrt','trNodes'].forEach(id=>$(id)?.addEventListener('change',updateTranscriptDownloadLink));
+$('transcriptFold')?.addEventListener('toggle',()=>{if($('transcriptFold').open)refreshTranscriptCount()});
 function setSideTab(tab){
   sideTab=tab;
   const isBm=tab==='bookmarks';

@@ -6,7 +6,7 @@
      anti-HOL-blocking streaming (bounded open-ended 206 ranges, 128KB chunks,
      TCP_NODELAY + 256KB loopback SNDBUF, targeted moov/seek fadvise instead of
      unconditional whole-file disk storm), cached manifests, HEAD support."""
-import json, os, re, time, uuid, struct, socket, socketserver, threading, datetime, mimetypes, logging
+import io, json, os, re, time, uuid, struct, zipfile, socket, socketserver, threading, datetime, mimetypes, logging
 from logging.handlers import RotatingFileHandler
 from collections import deque
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -20,6 +20,7 @@ VERSION = '1.9'
 STARTED_AT = int(time.time())
 
 COURSE_RE = re.compile(r'^/api/course/(\d+)$')
+TRANSCRIPTS_RE = re.compile(r'^/api/transcripts/(\d+)(?:\.zip)?$')
 MEDIA_RE  = re.compile(r'^/media/(\d+)/(videos|subtitles|audio|slides)/(.+)$')
 SLIDES_RE = re.compile(r'^/api/slides/(\d+)/([A-Za-z0-9_.-]+)$')
 WARM_RE   = re.compile(r'^/api/warm/(\d+)/(.+)$')
@@ -674,6 +675,122 @@ def _health(q):
         }
     return res
 
+_SRT_BLOCK_RE = re.compile(r'(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*\d{2}:\d{2}:\d{2}[,.]\d{3}[^\n]*\n([\s\S]*?)(?=\n{2,}|\Z)')
+
+def _srt_to_txt(srt_text, header=''):
+    lines = []
+    if header:
+        lines.append(header)
+        lines.append('=' * 40)
+    norm = srt_text.lstrip('\ufeff').replace('\r\n', '\n').replace('\r', '\n')
+    for m in _SRT_BLOCK_RE.finditer(norm):
+        hh, mm, ss = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        body = re.sub(r'<[^>]*>', '', m.group(4))
+        body = re.sub(r'\s+', ' ', body).strip()
+        if not body:
+            continue
+        ts = ('%02d:%02d:%02d' % (hh, mm, ss)) if hh else ('%02d:%02d' % (mm, ss))
+        lines.append('[%s] %s' % (ts, body))
+    return '\n'.join(lines) + '\n'
+
+def _build_transcripts_zip(tecl_id, q):
+    d = course_dir(tecl_id)
+    if not d:
+        return None, None, 'unknown teclId'
+    sub_dir = os.path.join(d, 'subtitles')
+    if not os.path.isdir(sub_dir):
+        return None, None, 'no subtitles directory'
+
+    want_txt = q.get('txt', ['1'])[0] != '0'
+    want_srt = q.get('srt', ['1'])[0] != '0'
+    want_nodes = q.get('nodes', ['0'])[0] == '1'
+    if not (want_txt or want_srt or want_nodes):
+        want_txt = True
+
+    cname = _course_name_for(tecl_id)
+    m = _get_manifest(tecl_id) or {}
+    sessions = m.get('sessions') or []
+
+    seen_srt = set()
+    seen_nodes = set()
+    entries = []
+    for idx, s in enumerate(sessions, 1):
+        label = s.get('label') or ''
+        if not label:
+            continue
+        t_str = (s.get('time') or '')[:16]
+        date_tag = t_str[:10] if len(t_str) >= 10 else ''
+        safe_stem = '%02d_%s_%s' % (idx, date_tag, label) if date_tag else ('%02d_%s' % (idx, label))
+        safe_stem = re.sub(r'[^A-Za-z0-9_.-]+', '_', safe_stem)
+        srt_fp = os.path.join(sub_dir, label + '.srt')
+        nodes_fp = os.path.join(sub_dir, label + '.nodes.json')
+        has_srt = os.path.isfile(srt_fp) and os.path.getsize(srt_fp) > 0
+        has_nodes = os.path.isfile(nodes_fp) and os.path.getsize(nodes_fp) > 0
+        if has_srt:
+            seen_srt.add(label + '.srt')
+        if has_nodes:
+            seen_nodes.add(label + '.nodes.json')
+        entries.append((idx, t_str or label, label, safe_stem, srt_fp if has_srt else None, nodes_fp if has_nodes else None))
+
+    # Include any extra .srt files in subtitles/ not listed in manifest
+    extra_idx = 0
+    for fn in sorted(os.listdir(sub_dir)):
+        if fn.endswith('.srt') and fn not in seen_srt:
+            fp = os.path.join(sub_dir, fn)
+            if os.path.isfile(fp) and os.path.getsize(fp) > 0:
+                extra_idx += 1
+                stem = fn[:-4]
+                nfp = os.path.join(sub_dir, stem + '.nodes.json')
+                has_n = os.path.isfile(nfp) and os.path.getsize(nfp) > 0
+                entries.append((len(entries) + 1, stem, stem, 'extra_%02d_%s' % (extra_idx, stem), fp, nfp if has_n else None))
+
+    if q.get('info', ['0'])[0] == '1':
+        srt_cnt = sum(1 for e in entries if e[4])
+        nodes_cnt = sum(1 for e in entries if e[5])
+        return {'teclId': str(tecl_id), 'course': cname, 'sessions': len(sessions),
+                'srt_count': srt_cnt, 'nodes_count': nodes_cnt}, None, None
+
+    buf = io.BytesIO()
+    idx_lines = [
+        '%s (%s) 课程转录压缩包' % (cname, tecl_id),
+        '导出时间: %s' % datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S'),
+        '节次总数: %d | 含转录节数: %d' % (len(entries), sum(1 for e in entries if e[4])),
+        '',
+    ]
+    merged_chunks = []
+    with zipfile.ZipFile(buf, 'w', compression=zipfile.ZIP_DEFLATED) as zf:
+        for idx, t_str, label, safe_stem, srt_fp, nodes_fp in entries:
+            if srt_fp:
+                try:
+                    with open(srt_fp, 'r', encoding='utf-8-sig', errors='replace') as f:
+                        srt_text = f.read()
+                except OSError:
+                    srt_text = ''
+                if srt_text:
+                    if want_srt:
+                        zf.writestr('srt/%s.srt' % safe_stem, srt_text.encode('utf-8'))
+                    if want_txt:
+                        hdr = '%s | 第 %02d 节 | %s | %s' % (cname, idx, t_str, label)
+                        txt_body = _srt_to_txt(srt_text, hdr)
+                        zf.writestr('txt/%s.txt' % safe_stem, txt_body.encode('utf-8'))
+                        merged_chunks.append(txt_body)
+                idx_lines.append('%02d. %s  (%s)  [OK]' % (idx, t_str, label))
+            else:
+                idx_lines.append('%02d. %s  (%s)  [无字幕]' % (idx, t_str, label))
+            if want_nodes and nodes_fp:
+                try:
+                    with open(nodes_fp, 'rb') as nf:
+                        zf.writestr('nodes/%s.nodes.json' % safe_stem, nf.read())
+                except OSError:
+                    pass
+        if want_txt and merged_chunks:
+            zf.writestr('all_transcripts.txt', ('\n'.join(merged_chunks)).encode('utf-8'))
+        zf.writestr('INDEX.txt', ('\n'.join(idx_lines) + '\n').encode('utf-8'))
+
+    data = buf.getvalue()
+    fname = '%s-transcripts.zip' % cname
+    return data, fname, None
+
 def _record_watch(tecl_id, fname, end, size):
     key = (str(tecl_id), fname)
     dur = _duration_for(tecl_id, fname)
@@ -821,7 +938,7 @@ class H(BaseHTTPRequestHandler):
         self.send_header('Access-Control-Allow-Origin', '*')
         self.send_header('Access-Control-Allow-Headers', 'Range, Content-Type')
         self.send_header('Access-Control-Allow-Methods', 'GET, HEAD, POST, DELETE, OPTIONS')
-        self.send_header('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, X-Speedtest-Bytes, X-Speedtest-Server-Ts')
+        self.send_header('Access-Control-Expose-Headers', 'Content-Range, Accept-Ranges, Content-Disposition, X-Speedtest-Bytes, X-Speedtest-Server-Ts')
     def _json(self, obj, code=200, nocache=False, head_only=False):
         b = json.dumps(obj, ensure_ascii=False).encode('utf-8')
         self.send_response(code)
@@ -1157,6 +1274,23 @@ class H(BaseHTTPRequestHandler):
             if man is not None:
                 self._json(man, head_only=head_only); return
             self._json({'error': 'no manifest yet (still downloading?)'}, 404, head_only=head_only); return
+        m = TRANSCRIPTS_RE.match(path)
+        if m:
+            tecl = m.group(1)
+            payload, fname, err = _build_transcripts_zip(tecl, q)
+            if err:
+                self._json({'error': err}, 404, head_only=head_only); return
+            if isinstance(payload, dict):
+                self._json(payload, nocache=True, head_only=head_only); return
+            self.send_response(200)
+            self.send_header('Content-Type', 'application/zip')
+            self.send_header('Content-Length', str(len(payload)))
+            self.send_header('Cache-Control', 'no-store')
+            self.send_header('Content-Disposition', 'attachment; filename="course-%s-transcripts.zip"; filename*=UTF-8\'\'%s' % (tecl, quote(fname)))
+            self._cors(); self.end_headers()
+            if not head_only:
+                self.wfile.write(payload)
+            return
         m = SLIDES_RE.match(path)
         if m:
             tecl, label = m.group(1), m.group(2)

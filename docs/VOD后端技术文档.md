@@ -515,4 +515,5 @@ curl -s  127.0.0.1:18080/api/progress
 | 收藏持久化 | `/api/bookmarks`、`POST /api/bookmarks/delete`、`DELETE /api/bookmarks`、`/bookmarks` | 落盘 `backend/bookmarks.json`；同一节 `±2 s` 自动去重合并；根据 `catalog.json` + `_get_manifest()` 自动补全课程名与节次序号 |
 | 裁剪与排版 | `/api/prefs` | 落盘 `backend/prefs.json`；按 `<teclId>:<chKey>` 存裁剪矩形，按 `<teclId>` 存双窗口归一化布局与 `z` 序；支持时间戳防乱序与 `{reset:true}` 清除 |
 | 下载校验 | `scripts/update_all.py` | 下载完成后自动用 `mp4_faststart()` 检查 `moov` 位置，在尾部时调用 `ffmpeg -c copy -movflags +faststart` 无损前置后再原子发布；校验 206 `Content-Range` |
+| 转录打包 | `GET /api/transcripts/<teclId>.zip` | 内存 `zipfile` 打包该课所有节次及 `subtitles/` 额外 `.srt`（`txt/`、`srt/`、合并 `all_transcripts.txt`、可选 `nodes/`、`INDEX.txt`）；`?info=1` 返回份数统计 |
 | SPA 宿主 | `frontend/original-vod-prototype/server.py` | 支持 `VOD_PORT` / `VOD_FRONT_PORT` 环境变量并动态替换 CSP 端口 |
